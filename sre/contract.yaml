@@ -3,7 +3,7 @@
 
 model:
   name: "CohereLabs/cohere-transcribe-2.0-nano"
-  config: "/Users/cynic/.cache/huggingface/hub/models--CohereLabs--cohere-transcribe-2.0-nano/snapshots/d99838e261282b5198596c33d7a106ca66230ff0/config.json"
+  config: "~/.cache/huggingface/hub/models--CohereLabs--cohere-transcribe-2.0-nano/snapshots/d99838e261282b5198596c33d7a106ca66230ff0/config.json"
   weights: "CohereLabs/cohere-transcribe-2.0-nano@d99838e261282b5198596c33d7a106ca66230ff0"
 
 precision:

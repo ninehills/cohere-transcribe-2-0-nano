@@ -2,6 +2,8 @@
 name = "cohere-asr-mlx"
 version = "0.2.0"
 description = "Zero-bloat native Apple Silicon (MLX + Metal) inference engine for Cohere Transcribe 2.0 (nano & 2.0)"
+readme = "README.md"
+license = "MIT"
 authors = [
     { name = "Tao Yang", email = "swulling@gmail.com" }
 ]
@@ -10,6 +12,10 @@ dependencies = [
     "mlx>=0.30.0",
     "numpy>=1.26.0",
 ]
+
+[project.urls]
+Homepage = "https://github.com/ninehills/cohere-transcribe-2-0-nano"
+Repository = "https://github.com/ninehills/cohere-transcribe-2-0-nano"
 
 [project.optional-dependencies]
 eval = [

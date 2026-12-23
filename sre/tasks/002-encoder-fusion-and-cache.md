@@ -48,10 +48,10 @@ Fusing `gate_proj + up_proj` into a single `[4608, 768]` projection (48 encoder 
 
 ## Commands
 - Quick logit check:
-  `cd /tmp/sre-cohere-cand-002 && /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/.venv/bin/python sre/check/verify.py --dataset-dir /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/data/eval_bilingual --ref-dir /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/sre/check/ref_cache --skip-full-asr`
+  `cd /tmp/sre-cohere-cand-002 && <REPO_ROOT>/.venv/bin/python sre/check/verify.py --dataset-dir <REPO_ROOT>/data/eval_bilingual --ref-dir <REPO_ROOT>/sre/check/ref_cache --skip-full-asr`
 - Quick staged + non-staged benchmark slice:
-  `cd /tmp/sre-cohere-cand-002 && /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/.venv/bin/python sre/bench/run.py --dataset-dir /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/data/eval_bilingual --limit 40 --repeats 3`
-  `cd /tmp/sre-cohere-cand-002 && /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/.venv/bin/python sre/bench/run.py --dataset-dir /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/data/eval_bilingual --limit 40 --repeats 1 --measure-stages`
+  `cd /tmp/sre-cohere-cand-002 && <REPO_ROOT>/.venv/bin/python sre/bench/run.py --dataset-dir <REPO_ROOT>/data/eval_bilingual --limit 40 --repeats 3`
+  `cd /tmp/sre-cohere-cand-002 && <REPO_ROOT>/.venv/bin/python sre/bench/run.py --dataset-dir <REPO_ROOT>/data/eval_bilingual --limit 40 --repeats 1 --measure-stages`
 
 ## Acceptance criteria
 1. `verify.py --skip-full-asr` passes cleanly (`mean_kl < 5e-3`, `top1 >= 0.985`, ideally `mean_kl < 2e-4` & `top1 = 1.0`).

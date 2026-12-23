@@ -73,9 +73,9 @@ Using MLX native primitives (`mx.fast.rms_norm`, `mx.fast.rope(..., traditional=
 ## Commands
 Use the main repo's `.venv`, dataset, and ref_cache:
 - Quick logit check (non-authoritative):
-  `cd /tmp/sre-cohere-cand-001 && /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/.venv/bin/python sre/check/verify.py --dataset-dir /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/data/eval_bilingual --ref-dir /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/sre/check/ref_cache --skip-full-asr`
+  `cd /tmp/sre-cohere-cand-001 && <REPO_ROOT>/.venv/bin/python sre/check/verify.py --dataset-dir <REPO_ROOT>/data/eval_bilingual --ref-dir <REPO_ROOT>/sre/check/ref_cache --skip-full-asr`
 - Quick benchmark slice (non-authoritative):
-  `cd /tmp/sre-cohere-cand-001 && /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/.venv/bin/python sre/bench/run.py --dataset-dir /Users/cynic/.t3/projects/cohere-transcribe-2-0-nano/data/eval_bilingual --limit 24 --repeats 1 --measure-stages`
+  `cd /tmp/sre-cohere-cand-001 && <REPO_ROOT>/.venv/bin/python sre/bench/run.py --dataset-dir <REPO_ROOT>/data/eval_bilingual --limit 24 --repeats 1 --measure-stages`
 
 ## Acceptance criteria
 1. `verify.py --skip-full-asr` passes with `mean_kl < 5e-3` and `top1_agreement >= 0.985` (ideally `mean_kl < 5e-4`, `top1 > 0.995`!).
