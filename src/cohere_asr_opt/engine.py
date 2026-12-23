@@ -105,6 +105,7 @@ class CohereTranscribeEngine:
             dec_ms = (t_dec - t_enc) * 1e3
         else:
             cross_kv = self.model.encode(input_features, valid_len=valid_len)
+            mx.async_eval(*[arr for kv in cross_kv for arr in kv])
             token_ids = self.model.greedy_decode(prompt_ids, cross_kv, max_new_tokens=max_new_tokens)
             prep_ms = 0.0
             enc_ms = 0.0

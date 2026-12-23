@@ -60,7 +60,9 @@ class EncFFNWeights:
 class EncoderLayerWeights:
     ff1: EncFFNWeights
     norm_sa: mx.array
-    sa_qkv_w: mx.array
+    sa_q_w: mx.array
+    sa_k_w: mx.array
+    sa_v_w: mx.array
     sa_q_norm: mx.array
     sa_k_norm: mx.array
     sa_out_w: mx.array
@@ -86,7 +88,8 @@ class DecoderLayerWeights:
     self_o_w: mx.array
     cross_norm: mx.array
     cross_q_w: mx.array
-    cross_kv_w: mx.array   # (2048, 1024) = k(1024) + v(1024)
+    cross_k_w: mx.array    # (1024, 1024)
+    cross_v_w: mx.array    # (1024, 1024)
     cross_q_norm: mx.array
     cross_k_norm: mx.array
     cross_o_w: mx.array
@@ -99,6 +102,9 @@ class CohereAsrV2MLXModel:
     """Native MLX BF16 CohereAsrV2 encoder-decoder model."""
 
     def __init__(self, model_path: str | Path) -> None:
+        # Cap Metal buffer cache to prevent multi-GB bloat across variable-length utterances
+        mx.set_cache_limit(512 * 1024 * 1024)
+
         root = Path(model_path)
         cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
         enc_cfg, dec_cfg = cfg["encoder_config"], cfg["decoder_config"]
@@ -111,7 +117,8 @@ class CohereAsrV2MLXModel:
         self.enc_eps = float(enc_cfg["rms_norm_eps"])
         self.enc_rope_base = float(enc_cfg["rope_parameters"]["rope_theta"])
         self.enc_conv_pad = (int(enc_cfg["conv_kernel_size"]) - 1) // 2
-        self.enc_ff_scale = mx.array(float(enc_cfg["feed_forward_residual_scale"]), dtype=mx.bfloat16)
+        ff_scale_f = float(enc_cfg["feed_forward_residual_scale"])
+        self.enc_ff_scale = mx.array(ff_scale_f, dtype=mx.bfloat16)
         self.sub_channels = int(enc_cfg["subsampling_conv_channels"])
         self.num_mel_bins = int(enc_cfg["num_mel_bins"])
 
@@ -147,14 +154,17 @@ class CohereAsrV2MLXModel:
 
         def load_ffn(prefix: str, idx: int) -> EncFFNWeights:
             fp = f"{prefix}.feed_forward{idx}"
+            # Fold residual scale (0.5, exact power of 2 in BF16) into down projection
+            down_w = (raw[f"{fp}.down_proj.weight"].astype(mx.float32) * ff_scale_f).astype(mx.bfloat16)
+            down_b = (raw[f"{fp}.down_proj.bias"].astype(mx.float32) * ff_scale_f).astype(mx.bfloat16)
             return EncFFNWeights(
                 norm=bf16(f"{prefix}.norm_feed_forward{idx}.weight"),
                 gate_w=bf16(f"{fp}.gate_proj.weight"),
                 gate_b=bf16(f"{fp}.gate_proj.bias"),
                 up_w=bf16(f"{fp}.up_proj.weight"),
                 up_b=bf16(f"{fp}.up_proj.bias"),
-                down_w=bf16(f"{fp}.down_proj.weight"),
-                down_b=bf16(f"{fp}.down_proj.bias"),
+                down_w=down_w,
+                down_b=down_b,
             )
 
         self.encoder_layers: list[EncoderLayerWeights] = []
@@ -174,9 +184,9 @@ class CohereAsrV2MLXModel:
                 EncoderLayerWeights(
                     ff1=load_ffn(p, 1),
                     norm_sa=bf16(f"{p}.norm_self_att.weight"),
-                    sa_qkv_w=mx.concatenate(
-                        [bf16(f"{p}.self_attn.linear_{k}.weight") for k in ("q", "k", "v")], axis=0
-                    ),
+                    sa_q_w=bf16(f"{p}.self_attn.linear_q.weight"),
+                    sa_k_w=bf16(f"{p}.self_attn.linear_k.weight"),
+                    sa_v_w=bf16(f"{p}.self_attn.linear_v.weight"),
                     sa_q_norm=bf16(f"{p}.self_attn.q_norm.weight"),
                     sa_k_norm=bf16(f"{p}.self_attn.k_norm.weight"),
                     sa_out_w=bf16(f"{p}.self_attn.linear_out.weight"),
@@ -213,9 +223,8 @@ class CohereAsrV2MLXModel:
                     self_o_w=bf16(f"{p}.self_attention.o_proj.weight"),
                     cross_norm=bf16(f"{p}.cross_norm.weight"),
                     cross_q_w=bf16(f"{p}.cross_attention.q_proj.weight"),
-                    cross_kv_w=mx.concatenate(
-                        [bf16(f"{p}.cross_attention.{k}_proj.weight") for k in ("k", "v")], axis=0
-                    ),
+                    cross_k_w=bf16(f"{p}.cross_attention.k_proj.weight"),
+                    cross_v_w=bf16(f"{p}.cross_attention.v_proj.weight"),
                     cross_q_norm=bf16(f"{p}.cross_attention.q_norm.weight"),
                     cross_k_norm=bf16(f"{p}.cross_attention.k_norm.weight"),
                     cross_o_w=bf16(f"{p}.cross_attention.o_proj.weight"),
@@ -249,22 +258,60 @@ class CohereAsrV2MLXModel:
             to_eval.extend(layer.__dict__.values())
         mx.eval(*to_eval)
         del raw
+        mx.clear_cache()
 
-        # Shapeless-compiled encoder FFN & Conv blocks (compile once, work for any T_enc)
+        # Single shapeless-compiled full encoder (subsampler + 24 Conformer blocks + bridge + cross-KV)
+        sub = self.subsampler
+        sub_ch = self.sub_channels
+        enc_layers = self.encoder_layers
+        dec_layers = self.decoder_layers
+        enc_final_norm = self.enc_final_norm
+        enc_bridge = self.encoder_bridge
         enc_eps, enc_pad, enc_dim = self.enc_eps, self.enc_conv_pad, self.enc_hidden
+        h_n, h_d, enc_scale, rope_base = self.enc_heads, self.enc_head_dim, self.enc_scale, self.enc_rope_base
+        dh_n, dh_d, dec_eps = self.dec_heads, self.dec_head_dim, self.dec_eps
 
-        def _enc_ff(x, norm, gw, gb, uw, ub, dw, db, ff_scale):
-            h = mx.fast.rms_norm(x, norm, enc_eps)
-            return x + ff_scale * ((nn.silu(h @ gw.T + gb) * (h @ uw.T + ub)) @ dw.T + db)
+        def _encode_all(patches):
+            x = nn.silu(patches @ sub.conv0_w2d.T + sub.conv0_b)
+            x = mx.conv2d(x, sub.conv2_w, stride=2, padding=1, groups=sub_ch) + sub.conv2_b
+            x = nn.silu(x @ sub.conv3_w.T + sub.conv3_b)
+            x = mx.conv2d(x, sub.conv5_w, stride=2, padding=1, groups=sub_ch) + sub.conv5_b
+            x = nn.silu(x @ sub.conv6_w.T + sub.conv6_b)
+            x = mx.flatten(x.transpose(0, 1, 3, 2), -2, -1) @ sub.out_w.T + sub.out_b
 
-        def _enc_conv(x, norm, aw, ab, bw, bb, dww, dwb, p2w, p2b):
-            h = mx.fast.rms_norm(x, norm, enc_eps)
-            h = (h @ aw.T + ab) * mx.sigmoid(h @ bw.T + bb)
-            h = nn.silu(mx.conv1d(h, dww, stride=1, padding=enc_pad, groups=enc_dim) + dwb)
-            return x + (h @ p2w.T + p2b)
+            for l in enc_layers:
+                f1 = l.ff1
+                h = mx.fast.rms_norm(x, f1.norm, enc_eps)
+                x = x + ((nn.silu(h @ f1.gate_w.T + f1.gate_b) * (h @ f1.up_w.T + f1.up_b)) @ f1.down_w.T + f1.down_b)
 
-        self._enc_ff_fn = mx.compile(_enc_ff, shapeless=True)
-        self._enc_conv_fn = mx.compile(_enc_conv, shapeless=True)
+                h = mx.fast.rms_norm(x, l.norm_sa, enc_eps)
+                q = mx.fast.rms_norm(mx.unflatten(h @ l.sa_q_w.T, -1, (h_n, h_d)), l.sa_q_norm, enc_eps).transpose(0, 2, 1, 3)
+                k = mx.fast.rms_norm(mx.unflatten(h @ l.sa_k_w.T, -1, (h_n, h_d)), l.sa_k_norm, enc_eps).transpose(0, 2, 1, 3)
+                v = mx.unflatten(h @ l.sa_v_w.T, -1, (h_n, h_d)).transpose(0, 2, 1, 3)
+                q = mx.fast.rope(q, h_d, traditional=False, base=rope_base, scale=1.0, offset=0)
+                k = mx.fast.rope(k, h_d, traditional=False, base=rope_base, scale=1.0, offset=0)
+                attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=enc_scale)
+                x = x + (mx.flatten(attn.transpose(0, 2, 1, 3), -2, -1) @ l.sa_out_w.T + l.sa_out_b)
+
+                h = mx.fast.rms_norm(x, l.norm_conv, enc_eps)
+                h = (h @ l.conv_pw1_a_w.T + l.conv_pw1_a_b) * mx.sigmoid(h @ l.conv_pw1_b_w.T + l.conv_pw1_b_b)
+                h = nn.silu(mx.conv1d(h, l.conv_dw_w, stride=1, padding=enc_pad, groups=enc_dim) + l.conv_dw_b)
+                x = x + (h @ l.conv_pw2_w.T + l.conv_pw2_b)
+
+                f2 = l.ff2
+                h = mx.fast.rms_norm(x, f2.norm, enc_eps)
+                x = x + ((nn.silu(h @ f2.gate_w.T + f2.gate_b) * (h @ f2.up_w.T + f2.up_b)) @ f2.down_w.T + f2.down_b)
+
+            enc_proj = mx.fast.rms_norm(x, enc_final_norm, enc_eps) @ enc_bridge.T
+            out: list[mx.array] = []
+            for dl in dec_layers:
+                ck = mx.fast.rms_norm(mx.unflatten(enc_proj @ dl.cross_k_w.T, -1, (dh_n, dh_d)), dl.cross_k_norm, dec_eps).transpose(0, 2, 1, 3)
+                cv = mx.unflatten(enc_proj @ dl.cross_v_w.T, -1, (dh_n, dh_d)).transpose(0, 2, 1, 3)
+                out.append(ck)
+                out.append(cv)
+            return out
+
+        self._encode_fn = mx.compile(_encode_all, shapeless=True)
         self._dec_step_cache: dict[int, tuple[Callable, mx.array, mx.array]] = {}
 
     def _get_compiled_dec_step(self, cache_len: int) -> tuple[Callable, mx.array, mx.array]:
@@ -329,11 +376,10 @@ class CohereAsrV2MLXModel:
         return entry
 
     def encode(self, input_features: mx.array, valid_len: int | None = None) -> list[tuple[mx.array, mx.array]]:
-        """Run subsampler + 24 Conformer blocks + bridge and precompute decoder cross-attention K/V."""
+        """Run subsampler + 24 Conformer blocks + folded bridge and precompute decoder cross-attention K/V."""
         x = input_features[:, :valid_len, :] if (valid_len is not None and valid_len < input_features.shape[1]) else input_features
 
-        # Subsampler: conv0 via exact 3x3 stride-2 im2col GEMM
-        s = self.subsampler
+        # Build exact 3x3 stride-2 im2col patches for conv0, then run single shapeless-compiled encoder
         t_in = x.shape[1]
         t_out0 = (t_in - 1) // 2 + 1
         xp = mx.pad(x, [(0, 0), (1, max(1, 2 * t_out0 - t_in)), (1, 1)])
@@ -341,54 +387,8 @@ class CohereAsrV2MLXModel:
         patches = mx.stack(
             [xp[:, dr : dr + t_end : 2, df : df + f_end : 2] for dr in range(3) for df in range(3)], axis=-1
         )
-        x = nn.silu(patches @ s.conv0_w2d.T + s.conv0_b)
-        x = mx.conv2d(x, s.conv2_w, stride=2, padding=1, groups=self.sub_channels) + s.conv2_b
-        x = nn.silu(x @ s.conv3_w.T + s.conv3_b)
-        x = mx.conv2d(x, s.conv5_w, stride=2, padding=1, groups=self.sub_channels) + s.conv5_b
-        x = nn.silu(x @ s.conv6_w.T + s.conv6_b)
-
-        # Match HF NCHW -> (B, T, C, F) -> (B, T, C*F) flattening order
-        bsz, t_enc, f_enc, c_enc = x.shape
-        x = x.transpose(0, 1, 3, 2).reshape(bsz, t_enc, c_enc * f_enc) @ s.out_w.T + s.out_b
-
-        eps, h_n, h_d, scale = self.enc_eps, self.enc_heads, self.enc_head_dim, self.enc_scale
-        rope_base, ff_scale, enc_dim = self.enc_rope_base, self.enc_ff_scale, self.enc_hidden
-        ff_fn, conv_fn = self._enc_ff_fn, self._enc_conv_fn
-
-        for layer in self.encoder_layers:
-            f1 = layer.ff1
-            x = ff_fn(x, f1.norm, f1.gate_w, f1.gate_b, f1.up_w, f1.up_b, f1.down_w, f1.down_b, ff_scale)
-
-            h = mx.fast.rms_norm(x, layer.norm_sa, eps)
-            q, k, v = mx.split(h @ layer.sa_qkv_w.T, 3, axis=-1)
-            q = mx.fast.rms_norm(q.reshape(bsz, t_enc, h_n, h_d), layer.sa_q_norm, eps).transpose(0, 2, 1, 3)
-            k = mx.fast.rms_norm(k.reshape(bsz, t_enc, h_n, h_d), layer.sa_k_norm, eps).transpose(0, 2, 1, 3)
-            v = v.reshape(bsz, t_enc, h_n, h_d).transpose(0, 2, 1, 3)
-            q = mx.fast.rope(q, h_d, traditional=False, base=rope_base, scale=1.0, offset=0)
-            k = mx.fast.rope(k, h_d, traditional=False, base=rope_base, scale=1.0, offset=0)
-            attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=scale)
-            x = x + (attn.transpose(0, 2, 1, 3).reshape(bsz, t_enc, enc_dim) @ layer.sa_out_w.T + layer.sa_out_b)
-
-            x = conv_fn(
-                x, layer.norm_conv, layer.conv_pw1_a_w, layer.conv_pw1_a_b,
-                layer.conv_pw1_b_w, layer.conv_pw1_b_b, layer.conv_dw_w, layer.conv_dw_b,
-                layer.conv_pw2_w, layer.conv_pw2_b,
-            )
-
-            f2 = layer.ff2
-            x = ff_fn(x, f2.norm, f2.gate_w, f2.gate_b, f2.up_w, f2.up_b, f2.down_w, f2.down_b, ff_scale)
-
-        enc_proj = mx.fast.rms_norm(x, self.enc_final_norm, eps) @ self.encoder_bridge.T
-
-        # Precompute cross-attention K/V once per utterance
-        cross_kv: list[tuple[mx.array, mx.array]] = []
-        dh_n, dh_d, dec_eps = self.dec_heads, self.dec_head_dim, self.dec_eps
-        for layer in self.decoder_layers:
-            ck, cv = mx.split(enc_proj @ layer.cross_kv_w.T, 2, axis=-1)
-            ck = mx.fast.rms_norm(ck.reshape(bsz, t_enc, dh_n, dh_d), layer.cross_k_norm, dec_eps).transpose(0, 2, 1, 3)
-            cv = cv.reshape(bsz, t_enc, dh_n, dh_d).transpose(0, 2, 1, 3)
-            cross_kv.append((ck, cv))
-        return cross_kv
+        flat_kv = self._encode_fn(patches)
+        return [(flat_kv[2 * i], flat_kv[2 * i + 1]) for i in range(self.dec_layers_n)]
 
     def _decoder_prefill_layer(
         self,
