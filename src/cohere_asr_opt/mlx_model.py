@@ -10,6 +10,8 @@ from typing import Callable
 import mlx.core as mx
 import mlx.nn as nn
 
+from .metal_kernels import EncoderMetalKernels
+
 
 def _fold_bn_into_dw_conv(
     dw_w: mx.array,
@@ -20,9 +22,10 @@ def _fold_bn_into_dw_conv(
     bn_var: mx.array,
     eps: float = 1e-5,
 ) -> tuple[mx.array, mx.array]:
-    """Fold PyTorch BatchNorm1d exactly into depthwise Conv1d in float32, return MLX BF16 layout."""
+    """Fold PyTorch BatchNorm1d exactly into depthwise Conv1d in float32, return coalesced (K, C) BF16."""
     scale = bn_w.astype(mx.float32) * mx.rsqrt(bn_var.astype(mx.float32) + eps)
-    w_fused = (dw_w.astype(mx.float32) * scale[:, None, None]).transpose(0, 2, 1).astype(mx.bfloat16)
+    # dw_w is (C, 1, K) -> fold -> (C, K) -> transpose to coalesced (K, C)
+    w_fused = mx.contiguous((dw_w.astype(mx.float32) * scale[:, None, None]).squeeze(1).T.astype(mx.bfloat16))
     b_fused = ((dw_b.astype(mx.float32) - bn_mean.astype(mx.float32)) * scale + bn_b.astype(mx.float32)).astype(
         mx.bfloat16
     )
@@ -31,28 +34,28 @@ def _fold_bn_into_dw_conv(
 
 @dataclass
 class SubsamplerWeights:
-    conv0_w2d: mx.array  # (256, 9) for exact 3x3 stride-2 im2col GEMM
+    conv0_w9c: mx.array  # (9, 256) coalesced for Metal fused conv0+conv2
     conv0_b: mx.array
-    conv2_w: mx.array    # (256, 3, 3, 1), groups=256
+    conv2_w9c: mx.array  # (9, 256) coalesced
     conv2_b: mx.array
-    conv3_w: mx.array    # (256, 256)
+    conv3_w: mx.array    # (256, 256) contiguous NN
     conv3_b: mx.array
-    conv5_w: mx.array    # (256, 3, 3, 1), groups=256
+    conv5_w9c: mx.array  # (9, 256) coalesced
     conv5_b: mx.array
-    conv6_w: mx.array    # (256, 256)
+    conv6_w: mx.array    # (256, 256) contiguous NN
     conv6_b: mx.array
-    out_w: mx.array      # (768, 4096)
+    out_w: mx.array      # (4096, 768) contiguous NN
     out_b: mx.array
 
 
 @dataclass
 class EncFFNWeights:
     norm: mx.array
-    gate_w: mx.array
+    gate_w: mx.array     # (768, 2304) contiguous NN
     gate_b: mx.array
-    up_w: mx.array
+    up_w: mx.array       # (768, 2304) contiguous NN
     up_b: mx.array
-    down_w: mx.array
+    down_w: mx.array     # (2304, 768) contiguous NN
     down_b: mx.array
 
 
@@ -60,21 +63,19 @@ class EncFFNWeights:
 class EncoderLayerWeights:
     ff1: EncFFNWeights
     norm_sa: mx.array
-    sa_q_w: mx.array
-    sa_k_w: mx.array
-    sa_v_w: mx.array
+    sa_q_w: mx.array     # (768, 768) contiguous NN
+    sa_k_w: mx.array     # (768, 768) contiguous NN
+    sa_v_w: mx.array     # (768, 768) contiguous NN
     sa_q_norm: mx.array
     sa_k_norm: mx.array
-    sa_out_w: mx.array
+    sa_out_w: mx.array   # (768, 768) contiguous NN
     sa_out_b: mx.array
     norm_conv: mx.array
-    conv_pw1_a_w: mx.array
-    conv_pw1_a_b: mx.array
-    conv_pw1_b_w: mx.array
-    conv_pw1_b_b: mx.array
-    conv_dw_w: mx.array
+    conv_pw1_w: mx.array # (768, 1536) fused pw1_a|pw1_b contiguous NN
+    conv_pw1_b: mx.array # (1536,)
+    conv_dw_w: mx.array  # (9, 768) coalesced for Metal glu_dw1d
     conv_dw_b: mx.array
-    conv_pw2_w: mx.array
+    conv_pw2_w: mx.array # (768, 768) contiguous NN
     conv_pw2_b: mx.array
     ff2: EncFFNWeights
 
@@ -138,33 +139,38 @@ class CohereAsrV2MLXModel:
 
         raw = mx.load(str(root / "model.safetensors"))
         bf16 = lambda key: raw[key].astype(mx.bfloat16)
+        nn_w = lambda key: mx.contiguous(raw[key].astype(mx.bfloat16).T)
 
         c = self.sub_channels
+        assert self.num_mel_bins == 128 and c == 256 and self.enc_hidden == 768
+        assert int(enc_cfg["conv_kernel_size"]) == 9 and self.dec_layers_n == 4
+        assert self.dec_heads == 8 and self.dec_head_dim == 128
+
         self.subsampler = SubsamplerWeights(
-            conv0_w2d=bf16("encoder.pre_encode.conv.0.weight").reshape(c, 9),
+            conv0_w9c=mx.contiguous(bf16("encoder.pre_encode.conv.0.weight").reshape(c, 9).T),
             conv0_b=bf16("encoder.pre_encode.conv.0.bias"),
-            conv2_w=bf16("encoder.pre_encode.conv.2.weight").transpose(0, 2, 3, 1),
+            conv2_w9c=mx.contiguous(bf16("encoder.pre_encode.conv.2.weight").reshape(c, 9).T),
             conv2_b=bf16("encoder.pre_encode.conv.2.bias"),
-            conv3_w=bf16("encoder.pre_encode.conv.3.weight").reshape(c, c),
+            conv3_w=mx.contiguous(bf16("encoder.pre_encode.conv.3.weight").reshape(c, c).T),
             conv3_b=bf16("encoder.pre_encode.conv.3.bias"),
-            conv5_w=bf16("encoder.pre_encode.conv.5.weight").transpose(0, 2, 3, 1),
+            conv5_w9c=mx.contiguous(bf16("encoder.pre_encode.conv.5.weight").reshape(c, 9).T),
             conv5_b=bf16("encoder.pre_encode.conv.5.bias"),
-            conv6_w=bf16("encoder.pre_encode.conv.6.weight").reshape(c, c),
+            conv6_w=mx.contiguous(bf16("encoder.pre_encode.conv.6.weight").reshape(c, c).T),
             conv6_b=bf16("encoder.pre_encode.conv.6.bias"),
-            out_w=bf16("encoder.pre_encode.out.weight"),
+            out_w=nn_w("encoder.pre_encode.out.weight"),
             out_b=bf16("encoder.pre_encode.out.bias"),
         )
 
         def load_ffn(prefix: str, idx: int) -> EncFFNWeights:
             fp = f"{prefix}.feed_forward{idx}"
-            # Fold residual scale (0.5, exact power of 2 in BF16) into down projection
-            down_w = (raw[f"{fp}.down_proj.weight"].astype(mx.float32) * ff_scale_f).astype(mx.bfloat16)
+            # Fold residual scale (0.5, exact power of 2 in BF16) into down projection, store contiguous NN
+            down_w = mx.contiguous((raw[f"{fp}.down_proj.weight"].astype(mx.float32) * ff_scale_f).astype(mx.bfloat16).T)
             down_b = (raw[f"{fp}.down_proj.bias"].astype(mx.float32) * ff_scale_f).astype(mx.bfloat16)
             return EncFFNWeights(
                 norm=bf16(f"{prefix}.norm_feed_forward{idx}.weight"),
-                gate_w=bf16(f"{fp}.gate_proj.weight"),
+                gate_w=nn_w(f"{fp}.gate_proj.weight"),
                 gate_b=bf16(f"{fp}.gate_proj.bias"),
-                up_w=bf16(f"{fp}.up_proj.weight"),
+                up_w=nn_w(f"{fp}.up_proj.weight"),
                 up_b=bf16(f"{fp}.up_proj.bias"),
                 down_w=down_w,
                 down_b=down_b,
@@ -181,34 +187,32 @@ class CohereAsrV2MLXModel:
                 raw[f"{p}.conv.batch_norm.running_mean"],
                 raw[f"{p}.conv.batch_norm.running_var"],
             )
-            pw1_w = bf16(f"{p}.conv.pointwise_conv1.weight").squeeze(-1)
+            pw1_w = mx.contiguous(bf16(f"{p}.conv.pointwise_conv1.weight").squeeze(-1).T)
             pw1_b = bf16(f"{p}.conv.pointwise_conv1.bias")
             self.encoder_layers.append(
                 EncoderLayerWeights(
                     ff1=load_ffn(p, 1),
                     norm_sa=bf16(f"{p}.norm_self_att.weight"),
-                    sa_q_w=bf16(f"{p}.self_attn.linear_q.weight"),
-                    sa_k_w=bf16(f"{p}.self_attn.linear_k.weight"),
-                    sa_v_w=bf16(f"{p}.self_attn.linear_v.weight"),
+                    sa_q_w=nn_w(f"{p}.self_attn.linear_q.weight"),
+                    sa_k_w=nn_w(f"{p}.self_attn.linear_k.weight"),
+                    sa_v_w=nn_w(f"{p}.self_attn.linear_v.weight"),
                     sa_q_norm=bf16(f"{p}.self_attn.q_norm.weight"),
                     sa_k_norm=bf16(f"{p}.self_attn.k_norm.weight"),
-                    sa_out_w=bf16(f"{p}.self_attn.linear_out.weight"),
+                    sa_out_w=nn_w(f"{p}.self_attn.linear_out.weight"),
                     sa_out_b=bf16(f"{p}.self_attn.linear_out.bias"),
                     norm_conv=bf16(f"{p}.norm_conv.weight"),
-                    conv_pw1_a_w=pw1_w[: self.enc_hidden],
-                    conv_pw1_a_b=pw1_b[: self.enc_hidden],
-                    conv_pw1_b_w=pw1_w[self.enc_hidden :],
-                    conv_pw1_b_b=pw1_b[self.enc_hidden :],
+                    conv_pw1_w=pw1_w,
+                    conv_pw1_b=pw1_b,
                     conv_dw_w=dw_w,
                     conv_dw_b=dw_b,
-                    conv_pw2_w=bf16(f"{p}.conv.pointwise_conv2.weight").squeeze(-1),
+                    conv_pw2_w=mx.contiguous(bf16(f"{p}.conv.pointwise_conv2.weight").squeeze(-1).T),
                     conv_pw2_b=bf16(f"{p}.conv.pointwise_conv2.bias"),
                     ff2=load_ffn(p, 2),
                 )
             )
 
         self.enc_final_norm = bf16("encoder.final_norm.weight")
-        self.encoder_bridge = bf16("transf_decoder._decoder.encoder_bridge.weight")
+        self.encoder_bridge = nn_w("transf_decoder._decoder.encoder_bridge.weight")
         self.embed_w = bf16("transf_decoder._decoder.embedding.token_embedding.weight")
         self.dec_final_norm = bf16("transf_decoder._decoder.final_norm.weight")
 
@@ -238,12 +242,19 @@ class CohereAsrV2MLXModel:
                 )
             )
 
+        # Packed batched cross-KV projection weights (8, 1024, 1024) NN and stacked K-norms (4, 128)
+        self.cross_kv_w_b8 = mx.contiguous(
+            mx.stack([w.T for dl in self.decoder_layers for w in (dl.cross_k_w, dl.cross_v_w)], axis=0)
+        )
+        self.cross_k_norms = mx.contiguous(mx.stack([dl.cross_k_norm for dl in self.decoder_layers], axis=0))
+
         # Pre-allocated int32 scalar offsets to avoid per-step array allocation in decode loop
         self._offsets = [mx.array(i, dtype=mx.int32) for i in range(512)]
 
         # Materialize all packed/folded weights and release raw safetensors dict
         to_eval: list[mx.array] = [
             self.enc_ff_scale, self.enc_final_norm, self.encoder_bridge, self.embed_w, self.dec_final_norm,
+            self.cross_kv_w_b8, self.cross_k_norms,
             *self._offsets,
             *self.subsampler.__dict__.values(),
         ]
@@ -256,58 +267,60 @@ class CohereAsrV2MLXModel:
         del raw
         mx.clear_cache()
 
-        # Single shapeless-compiled full encoder (subsampler + 24 Conformer blocks + bridge + cross-KV)
+        # Custom Metal kernels + 25 shapeless-compiled 2D NN encoder blocks interleaved with 24 Metal glu_dw1d calls
+        self._metal = EncoderMetalKernels(dec_eps=self.dec_eps)
         sub = self.subsampler
-        sub_ch = self.sub_channels
         enc_layers = self.encoder_layers
-        dec_layers = self.decoder_layers
         enc_final_norm = self.enc_final_norm
         enc_bridge = self.encoder_bridge
-        enc_eps, enc_pad, enc_dim = self.enc_eps, self.enc_conv_pad, self.enc_hidden
+        cross_kv_w_b8 = self.cross_kv_w_b8
+        enc_eps = self.enc_eps
         h_n, h_d, enc_scale, rope_base = self.enc_heads, self.enc_head_dim, self.enc_scale, self.enc_rope_base
-        dh_n, dh_d, dec_eps = self.dec_heads, self.dec_head_dim, self.dec_eps
 
-        def _encode_all(patches):
-            x = nn.silu(patches @ sub.conv0_w2d.T + sub.conv0_b)
-            x = mx.conv2d(x, sub.conv2_w, stride=2, padding=1, groups=sub_ch) + sub.conv2_b
-            x = nn.silu(x @ sub.conv3_w.T + sub.conv3_b)
-            x = mx.conv2d(x, sub.conv5_w, stride=2, padding=1, groups=sub_ch) + sub.conv5_b
-            x = nn.silu(x @ sub.conv6_w.T + sub.conv6_b)
-            x = mx.flatten(x.transpose(0, 1, 3, 2), -2, -1) @ sub.out_w.T + sub.out_b
+        def _do_ffn(x: mx.array, f: EncFFNWeights) -> mx.array:
+            h = mx.fast.rms_norm(x, f.norm, enc_eps)
+            return x + ((nn.silu(h @ f.gate_w + f.gate_b) * (h @ f.up_w + f.up_b)) @ f.down_w + f.down_b)
 
-            for l in enc_layers:
-                f1 = l.ff1
-                h = mx.fast.rms_norm(x, f1.norm, enc_eps)
-                x = x + ((nn.silu(h @ f1.gate_w.T + f1.gate_b) * (h @ f1.up_w.T + f1.up_b)) @ f1.down_w.T + f1.down_b)
+        def _do_sa(x: mx.array, l: EncoderLayerWeights) -> mx.array:
+            h = mx.fast.rms_norm(x, l.norm_sa, enc_eps)
+            q = mx.expand_dims(mx.fast.rms_norm(mx.unflatten(h @ l.sa_q_w, -1, (h_n, h_d)), l.sa_q_norm, enc_eps).transpose(1, 0, 2), 0)
+            k = mx.expand_dims(mx.fast.rms_norm(mx.unflatten(h @ l.sa_k_w, -1, (h_n, h_d)), l.sa_k_norm, enc_eps).transpose(1, 0, 2), 0)
+            v = mx.expand_dims(mx.unflatten(h @ l.sa_v_w, -1, (h_n, h_d)).transpose(1, 0, 2), 0)
+            q = mx.fast.rope(q, h_d, traditional=False, base=rope_base, scale=1.0, offset=0)
+            k = mx.fast.rope(k, h_d, traditional=False, base=rope_base, scale=1.0, offset=0)
+            attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=enc_scale)
+            return x + (mx.flatten(mx.squeeze(attn, 0).transpose(1, 0, 2), -2, -1) @ l.sa_out_w + l.sa_out_b)
 
-                h = mx.fast.rms_norm(x, l.norm_sa, enc_eps)
-                q = mx.fast.rms_norm(mx.unflatten(h @ l.sa_q_w.T, -1, (h_n, h_d)), l.sa_q_norm, enc_eps).transpose(0, 2, 1, 3)
-                k = mx.fast.rms_norm(mx.unflatten(h @ l.sa_k_w.T, -1, (h_n, h_d)), l.sa_k_norm, enc_eps).transpose(0, 2, 1, 3)
-                v = mx.unflatten(h @ l.sa_v_w.T, -1, (h_n, h_d)).transpose(0, 2, 1, 3)
-                q = mx.fast.rope(q, h_d, traditional=False, base=rope_base, scale=1.0, offset=0)
-                k = mx.fast.rope(k, h_d, traditional=False, base=rope_base, scale=1.0, offset=0)
-                attn = mx.fast.scaled_dot_product_attention(q, k, v, scale=enc_scale)
-                x = x + (mx.flatten(attn.transpose(0, 2, 1, 3), -2, -1) @ l.sa_out_w.T + l.sa_out_b)
+        def _make_head(l0: EncoderLayerWeights) -> Callable:
+            def _head(c6t: mx.array) -> tuple[mx.array, mx.array]:
+                x = c6t @ sub.out_w + sub.out_b
+                x = _do_ffn(x, l0.ff1)
+                x = _do_sa(x, l0)
+                ab = mx.fast.rms_norm(x, l0.norm_conv, enc_eps) @ l0.conv_pw1_w
+                return x, ab
+            return mx.compile(_head, shapeless=True)
 
-                h = mx.fast.rms_norm(x, l.norm_conv, enc_eps)
-                h = (h @ l.conv_pw1_a_w.T + l.conv_pw1_a_b) * mx.sigmoid(h @ l.conv_pw1_b_w.T + l.conv_pw1_b_b)
-                h = nn.silu(mx.conv1d(h, l.conv_dw_w, stride=1, padding=enc_pad, groups=enc_dim) + l.conv_dw_b)
-                x = x + (h @ l.conv_pw2_w.T + l.conv_pw2_b)
+        def _make_mid(lp: EncoderLayerWeights, ln: EncoderLayerWeights) -> Callable:
+            def _mid(x: mx.array, h_dw: mx.array) -> tuple[mx.array, mx.array]:
+                x = x + (h_dw @ lp.conv_pw2_w + lp.conv_pw2_b)
+                x = _do_ffn(x, lp.ff2)
+                x = _do_ffn(x, ln.ff1)
+                x = _do_sa(x, ln)
+                ab = mx.fast.rms_norm(x, ln.norm_conv, enc_eps) @ ln.conv_pw1_w
+                return x, ab
+            return mx.compile(_mid, shapeless=True)
 
-                f2 = l.ff2
-                h = mx.fast.rms_norm(x, f2.norm, enc_eps)
-                x = x + ((nn.silu(h @ f2.gate_w.T + f2.gate_b) * (h @ f2.up_w.T + f2.up_b)) @ f2.down_w.T + f2.down_b)
+        def _make_tail(ll: EncoderLayerWeights) -> Callable:
+            def _tail(x: mx.array, h_dw: mx.array) -> mx.array:
+                x = x + (h_dw @ ll.conv_pw2_w + ll.conv_pw2_b)
+                x = _do_ffn(x, ll.ff2)
+                enc_proj = mx.fast.rms_norm(x, enc_final_norm, enc_eps) @ enc_bridge
+                return mx.expand_dims(enc_proj, 0) @ cross_kv_w_b8
+            return mx.compile(_tail, shapeless=True)
 
-            enc_proj = mx.fast.rms_norm(x, enc_final_norm, enc_eps) @ enc_bridge.T
-            out: list[mx.array] = []
-            for dl in dec_layers:
-                ck = mx.fast.rms_norm(mx.unflatten(enc_proj @ dl.cross_k_w.T, -1, (dh_n, dh_d)), dl.cross_k_norm, dec_eps).transpose(0, 2, 1, 3)
-                cv = mx.unflatten(enc_proj @ dl.cross_v_w.T, -1, (dh_n, dh_d)).transpose(0, 2, 1, 3)
-                out.append(ck)
-                out.append(cv)
-            return out
-
-        self._encode_fn = mx.compile(_encode_all, shapeless=True)
+        self._enc_head = _make_head(enc_layers[0])
+        self._enc_mids = [_make_mid(enc_layers[i], enc_layers[i + 1]) for i in range(self.enc_layers_n - 1)]
+        self._enc_tail = _make_tail(enc_layers[-1])
         self._prefill_cache: dict[tuple[int, int], Callable] = {}
         self._dec_step_cache: dict[int, Callable] = {}
         self._prompt_arr_cache: dict[tuple[int, ...], mx.array] = {}
@@ -438,19 +451,33 @@ class CohereAsrV2MLXModel:
         return fn
 
     def encode(self, input_features: mx.array, valid_len: int | None = None) -> list[tuple[mx.array, mx.array]]:
-        """Run subsampler + 24 Conformer blocks + folded bridge and precompute decoder cross-attention K/V."""
-        x = input_features[:, :valid_len, :] if (valid_len is not None and valid_len < input_features.shape[1]) else input_features
+        """Run Metal-fused subsampler + 24 Conformer blocks + batched cross-KV precomputation."""
+        mel = input_features[:, :valid_len, :] if (valid_len is not None and valid_len < input_features.shape[1]) else input_features
+        mel = mx.contiguous(mel)
 
-        # Build exact 3x3 stride-2 im2col patches for conv0, then run single shapeless-compiled encoder
-        t_in = x.shape[1]
-        t_out0 = (t_in - 1) // 2 + 1
-        xp = mx.pad(x, [(0, 0), (1, max(1, 2 * t_out0 - t_in)), (1, 1)])
-        t_end, f_end = 2 * t_out0, self.num_mel_bins
-        patches = mx.stack(
-            [xp[:, dr : dr + t_end : 2, df : df + f_end : 2] for dr in range(3) for df in range(3)], axis=-1
-        )
-        flat_kv = self._encode_fn(patches)
-        return [(flat_kv[2 * i], flat_kv[2 * i + 1]) for i in range(self.dec_layers_n)]
+        sub, mk = self.subsampler, self._metal
+        t_in = mel.shape[1]
+        t0 = (t_in - 1) // 2 + 1
+        t2 = (t0 - 1) // 2 + 1
+        t5 = (t2 - 1) // 2 + 1
+
+        x = mk.sub_c0c2(mel, sub.conv0_w9c, sub.conv0_b, sub.conv2_w9c, sub.conv2_b, t2)
+        x = (x.reshape(t2 * 32, 256) @ sub.conv3_w).reshape(1, t2, 32, 256)
+        x = mk.sub_c5(x, sub.conv3_b, sub.conv5_w9c, sub.conv5_b, t5)
+        x = x.reshape(t5 * 16, 256) @ sub.conv6_w
+        c6t = mk.sub_c6_silu_tr(x, sub.conv6_b, t5)
+
+        x, ab = self._enc_head(c6t)
+        mids = self._enc_mids
+        for i, l in enumerate(self.encoder_layers):
+            h_dw = mk.enc_glu_dw1d(ab, l.conv_pw1_b, l.conv_dw_w, l.conv_dw_b, t5)
+            if i < len(mids):
+                x, ab = mids[i](x, h_dw)
+            else:
+                all_kv = self._enc_tail(x, h_dw)
+                flat_kv = mk.cross_kv_norm_tr(all_kv, self.cross_k_norms, t5)
+                return [(flat_kv[2 * j], flat_kv[2 * j + 1]) for j in range(self.dec_layers_n)]
+        raise RuntimeError("unreachable")
 
     def _decoder_prefill_layer(
         self,
