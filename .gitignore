@@ -2,6 +2,7 @@
 __pycache__/
 *.pyc
 .pytest_cache/
+dist/
 data/raw/
 data/eval_bilingual/audio/
 sre/runs/

@@ -11,11 +11,12 @@ from pathlib import Path
 
 import mlx.core as mx
 import numpy as np
-from tokenizers import Tokenizer
 
+from .audio import load_audio_16k_mono
 from .features import NativeMelFeatureExtractor
 from .mlx_model import CohereAsrV2MLXModel
 from .presets import ModelPreset, get_preset, resolve_model_dir
+from .tokenizer import SimpleTokenizer
 
 DEFAULT_PRESET = "nano"
 _NO_SPACE_LANGS = {"zh", "ja"}
@@ -34,29 +35,6 @@ def _is_cjk_char(ch: str) -> bool:
 def _is_cjk_script(text: str) -> bool:
     letters = [ch for ch in text if unicodedata.category(ch).startswith("L")]
     return 2 * sum(_is_cjk_char(ch) for ch in letters) > len(letters)
-
-
-def load_audio_16k_mono(audio_path: str | Path) -> tuple[np.ndarray, float]:
-    """Load any audio file (wav/flac/ogg/mp3/m4a) as contiguous 16kHz mono float32 waveform."""
-    import soundfile as sf
-
-    path = Path(audio_path)
-    try:
-        wav, sr = sf.read(str(path), dtype="float32", always_2d=False)
-    except Exception:
-        import librosa
-
-        wav, sr = librosa.load(str(path), sr=16000, mono=True)
-        return np.ascontiguousarray(wav, dtype=np.float32), len(wav) / 16000.0
-
-    if wav.ndim > 1:
-        wav = wav.mean(axis=-1)
-    if sr != 16000:
-        import librosa
-
-        wav = librosa.resample(wav, orig_sr=sr, target_sr=16000)
-    wav = np.ascontiguousarray(wav, dtype=np.float32)
-    return wav, len(wav) / 16000.0
 
 
 @dataclass
@@ -106,7 +84,7 @@ class CohereTranscribeEngine:
         self._fast_path_max_samples = int(
             round(self.feature_extractor.fast_path_threshold_s * self.feature_extractor.sampling_rate)
         )
-        self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
+        self.tokenizer = SimpleTokenizer(root / "tokenizer.json")
 
         eff_cache_mb = (
             cache_limit_mb
