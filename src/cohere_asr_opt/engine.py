@@ -1,4 +1,4 @@
-"""Native Apple MLX BF16 inference engine for CohereLabs/cohere-transcribe-2.0-nano."""
+"""Unified native Apple MLX BF16 inference engine for Cohere Transcribe 2.0 (nano & 2.0)."""
 
 from __future__ import annotations
 
@@ -15,12 +15,9 @@ from tokenizers import Tokenizer
 
 from .features import NativeMelFeatureExtractor
 from .mlx_model import CohereAsrV2MLXModel
+from .presets import ModelPreset, get_preset, resolve_model_dir
 
-DEFAULT_MODEL_PATH = (
-    "/Users/cynic/.cache/huggingface/hub/models--CohereLabs--cohere-transcribe-2.0-nano"
-    "/snapshots/d99838e261282b5198596c33d7a106ca66230ff0"
-)
-
+DEFAULT_PRESET = "nano"
 _NO_SPACE_LANGS = {"zh", "ja"}
 
 
@@ -39,6 +36,29 @@ def _is_cjk_script(text: str) -> bool:
     return 2 * sum(_is_cjk_char(ch) for ch in letters) > len(letters)
 
 
+def load_audio_16k_mono(audio_path: str | Path) -> tuple[np.ndarray, float]:
+    """Load any audio file (wav/flac/ogg/mp3/m4a) as contiguous 16kHz mono float32 waveform."""
+    import soundfile as sf
+
+    path = Path(audio_path)
+    try:
+        wav, sr = sf.read(str(path), dtype="float32", always_2d=False)
+    except Exception:
+        import librosa
+
+        wav, sr = librosa.load(str(path), sr=16000, mono=True)
+        return np.ascontiguousarray(wav, dtype=np.float32), len(wav) / 16000.0
+
+    if wav.ndim > 1:
+        wav = wav.mean(axis=-1)
+    if sr != 16000:
+        import librosa
+
+        wav = librosa.resample(wav, orig_sr=sr, target_sr=16000)
+    wav = np.ascontiguousarray(wav, dtype=np.float32)
+    return wav, len(wav) / 16000.0
+
+
 @dataclass
 class TranscribeResult:
     text: str
@@ -52,23 +72,29 @@ class TranscribeResult:
 
 
 class CohereTranscribeEngine:
-    """Single-concurrency ASR engine for CohereLabs/cohere-transcribe-2.0-nano (MLX BF16)."""
+    """Unified single-concurrency MLX BF16 ASR engine for Cohere Transcribe 2.0 Nano & 2.0."""
 
     backend_name: str = "mlx-bf16"
 
     def __init__(
         self,
-        model_path: str = DEFAULT_MODEL_PATH,
+        model_path: str | Path | None = None,
+        preset: str | ModelPreset | None = None,
         device: str = "mlx",
         dtype: object = mx.bfloat16,
         feature_backend: str | None = None,
         fft_workers: int | None = None,
+        cache_limit_mb: int | None = None,
+        init_kv_cache_len: int | None = None,
     ) -> None:
-        self.model_path = str(Path(model_path))
+        target = preset if preset is not None else (model_path if model_path is not None else DEFAULT_PRESET)
+        root, resolved_preset = resolve_model_dir(target)
+        self.preset: ModelPreset | None = resolved_preset
+        self.preset_name: str = resolved_preset.name if resolved_preset is not None else root.name
+        self.model_path = str(root)
         self.device = device
         self.dtype = dtype
 
-        root = Path(self.model_path)
         proc_cfg_path = root / "processor_config.json"
         self._proc_cfg = json.loads(proc_cfg_path.read_text(encoding="utf-8")) if proc_cfg_path.exists() else {}
 
@@ -81,7 +107,22 @@ class CohereTranscribeEngine:
             round(self.feature_extractor.fast_path_threshold_s * self.feature_extractor.sampling_rate)
         )
         self.tokenizer = Tokenizer.from_file(str(root / "tokenizer.json"))
-        self.model = CohereAsrV2MLXModel(self.model_path)
+
+        eff_cache_mb = (
+            cache_limit_mb
+            if cache_limit_mb is not None
+            else (resolved_preset.cache_limit_mb if resolved_preset is not None else 512)
+        )
+        eff_init_kv = (
+            init_kv_cache_len
+            if init_kv_cache_len is not None
+            else (resolved_preset.init_kv_cache_len if resolved_preset is not None else 80)
+        )
+        self.model = CohereAsrV2MLXModel(
+            self.model_path,
+            cache_limit_mb=eff_cache_mb,
+            init_kv_cache_len=eff_init_kv,
+        )
 
         self._prompt_template: list[str] = self._proc_cfg.get(
             "prompt_template",
@@ -89,6 +130,10 @@ class CohereTranscribeEngine:
         )
         self._prompt_slots: dict = self._proc_cfg.get("prompt_slots", {})
         self._prompt_cache: dict[tuple[str | None, str], list[int]] = {}
+
+    @classmethod
+    def from_preset(cls, name: str = DEFAULT_PRESET, **kwargs) -> "CohereTranscribeEngine":
+        return cls(preset=get_preset(name), **kwargs)
 
     def synchronize(self) -> None:
         mx.synchronize()
@@ -154,7 +199,7 @@ class CohereTranscribeEngine:
     def transcribe_one(
         self,
         waveform: np.ndarray,
-        language: str,
+        language: str | None = None,
         transcript_mode: str = "verbatim",
         max_new_tokens: int = 256,
         measure_stages: bool = False,
@@ -163,7 +208,6 @@ class CohereTranscribeEngine:
         prompt_ids = self._get_prompt_ids(language, transcript_mode)
         prompt_len = len(prompt_ids)
 
-        # Fast path for audio <= 30s (max_audio_clip_s - overlap_chunk_second)
         if waveform.shape[0] <= self._fast_path_max_samples:
             token_ids, prep_ms, enc_ms, dec_ms = self._transcribe_chunk(
                 waveform, prompt_ids, max_new_tokens, measure_stages
@@ -181,7 +225,6 @@ class CohereTranscribeEngine:
                 total_ms=(t_end - t0) * 1e3,
             )
 
-        # Long-audio energy-based chunking (> 30s)
         chunks = self.feature_extractor.split_audio_chunks_energy(waveform)
         chunk_texts: list[str] = []
         all_token_ids: list[int] = list(prompt_ids)
@@ -216,6 +259,25 @@ class CohereTranscribeEngine:
             dec_ms=dec_ms,
             total_ms=(t_end - t0) * 1e3,
         )
+
+    def transcribe_file(
+        self,
+        audio_path: str | Path,
+        language: str | None = None,
+        transcript_mode: str = "verbatim",
+        max_new_tokens: int = 256,
+        measure_stages: bool = False,
+    ) -> tuple[TranscribeResult, float]:
+        """Load an audio file and transcribe it. Returns (TranscribeResult, audio_duration_s)."""
+        wav, dur_s = load_audio_16k_mono(audio_path)
+        res = self.transcribe_one(
+            wav,
+            language=language,
+            transcript_mode=transcript_mode,
+            max_new_tokens=max_new_tokens,
+            measure_stages=measure_stages,
+        )
+        return res, dur_s
 
     def teacher_forced_logits(
         self,

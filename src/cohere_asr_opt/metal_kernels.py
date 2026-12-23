@@ -1,4 +1,4 @@
-"""Custom Apple Metal kernels (via mx.fast.metal_kernel) for the FastConformer encoder."""
+"""Custom Apple Metal kernels (via mx.fast.metal_kernel) for FastConformer encoders (nano & 2.0)."""
 
 from __future__ import annotations
 
@@ -6,9 +6,7 @@ import mlx.core as mx
 
 # ---------------------------------------------------------------------------
 # E4a: Fused Subsampler conv0 (3x3 s2, 1->256) + SiLU + conv2 (dw3x3 s2, 256) + bias
-# Weights c0_w, c2_w stored in coalesced (9, 256) BF16 layout.
-# Computes 4 outputs along frequency axis per thread (scalar accumulators, zero spill),
-# eliminating Python im2col patch materialization and the 16.9 MB conv0 intermediate tensor.
+# Shared across Cohere Transcribe 2.0 Nano and 2.0 (both num_mel_bins=128, sub_channels=256).
 # Grid: (256, 8, T_out2), Threadgroup: (256, 1, 1).
 # ---------------------------------------------------------------------------
 _SUB_C0C2_1X4_SRC = """
@@ -75,8 +73,6 @@ _SUB_C0C2_1X4_SRC = """
 
 # ---------------------------------------------------------------------------
 # E4b: Fused (conv3_bias + SiLU) + conv5 (dw3x3 s2, 256) + conv5_bias.
-# Input x: (1, T2, 32, 256), Output: (1, T5, 16, 256).
-# Coalesced (9, 256) weights, 1x4 unrolled along frequency axis.
 # Grid: (256, 4, T_out5), Threadgroup: (256, 1, 1).
 # ---------------------------------------------------------------------------
 _SUB_C5_1X4_SRC = """
@@ -137,18 +133,18 @@ _SUB_C6_SILU_TR_SRC = """
 """
 
 # ---------------------------------------------------------------------------
-# E2: Fused GLU (pw1_bias + sigmoid + mul) + DWConv1d (K=9, pad=4, groups=768) + bias + SiLU.
-# Input ab: (T, 1536), ab_b: (1536,), dw_w: (9, 768) coalesced, dw_b: (768,) -> out: (T, 768).
-# T_TILE=64 with 72x32 bfloat shared-memory tile and 8-step sliding register window.
-# Grid: (768, ((T + 63) // 64) * 8, 1), Threadgroup: (32, 8, 1).
+# E2: Fused GLU (pw1_bias + sigmoid + mul) + DWConv1d (K=9, pad=4, groups=C) + bias + SiLU.
+# Parameterized over encoder hidden_size C (768 for nano, 1280 for 2.0; must be multiple of 32).
+# Grid: (C, ((T + 63) // 64) * 8, 1), Threadgroup: (32, 8, 1).
 # ---------------------------------------------------------------------------
-_ENC_GLU_DW1D_T64_SRC = """
+_ENC_GLU_DW1D_T64_TMPL = """
     uint tx = thread_position_in_threadgroup.x;
     uint ty = thread_position_in_threadgroup.y;
     uint c = threadgroup_position_in_grid.x * 32 + tx;
     int t_base = (int)(threadgroup_position_in_grid.y * 64);
     int T_len = (int)ab_shape[0];
-    int C = 768;
+    const int C = __C__;
+    const uint C2 = __2C__;
 
     float ba = float(ab_b[c]);
     float bb = float(ab_b[c + C]);
@@ -157,7 +153,7 @@ _ENC_GLU_DW1D_T64_SRC = """
     for (int i = (int)ty; i < 72; i += 8) {
         int tr = t_base + i - 4;
         if (tr >= 0 && tr < T_len) {
-            uint row = (uint)tr * 1536;
+            uint row = (uint)tr * C2;
             float a = float(T(float(ab[row + c]) + ba));
             float g = float(T(float(ab[row + C + c]) + bb));
             tile[i][tx] = T(a * float(T(metal::fast::divide(1.0f, 1.0f + metal::fast::exp(-g)))));
@@ -167,9 +163,9 @@ _ENC_GLU_DW1D_T64_SRC = """
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
 
-    float w0 = float(dw_w[0 * 768 + c]), w1 = float(dw_w[1 * 768 + c]), w2 = float(dw_w[2 * 768 + c]);
-    float w3 = float(dw_w[3 * 768 + c]), w4 = float(dw_w[4 * 768 + c]), w5 = float(dw_w[5 * 768 + c]);
-    float w6 = float(dw_w[6 * 768 + c]), w7 = float(dw_w[7 * 768 + c]), w8 = float(dw_w[8 * 768 + c]);
+    float w0 = float(dw_w[0 * C + c]), w1 = float(dw_w[1 * C + c]), w2 = float(dw_w[2 * C + c]);
+    float w3 = float(dw_w[3 * C + c]), w4 = float(dw_w[4 * C + c]), w5 = float(dw_w[5 * C + c]);
+    float w6 = float(dw_w[6 * C + c]), w7 = float(dw_w[7 * C + c]), w8 = float(dw_w[8 * C + c]);
     float bias = float(dw_b[c]);
 
     int ti0 = (int)ty * 8;
@@ -193,11 +189,12 @@ _ENC_GLU_DW1D_T64_SRC = """
 """
 
 # ---------------------------------------------------------------------------
-# Cross-KV fused RMSNorm + transpose for all 4 decoder layers from batched (8, T, 1024).
+# Cross-KV fused RMSNorm + transpose for L decoder layers from batched (2*L, T, 1024).
 # Zero threadgroup memory: 1 simdgroup (32 lanes) per head of 128 dims (4 elems/lane).
+# Supports any dec_layers_n (4 for nano, 8 for 2.0).
 # Grid: (32, 8, T), Threadgroup: (32, 8, 1).
 # ---------------------------------------------------------------------------
-_CROSS_KV_NORM_TR_TMPL = """
+_CROSS_KV_NORM_TR_HEADER = """
     uint lane = thread_position_in_threadgroup.x;
     uint h    = thread_position_in_threadgroup.y;
     uint t    = threadgroup_position_in_grid.z;
@@ -225,19 +222,18 @@ _CROSS_KV_NORM_TR_TMPL = """
         CV_OUT[out_base + lane + 64] = all_kv[vb + lane + 64]; \
         CV_OUT[out_base + lane + 96] = all_kv[vb + lane + 96]; \
     }
-
-    DO_LAYER(0, ck0, cv0);
-    DO_LAYER(1, ck1, cv1);
-    DO_LAYER(2, ck2, cv2);
-    DO_LAYER(3, ck3, cv3);
-    #undef DO_LAYER
 """
 
 
 class EncoderMetalKernels:
     """Compiled Metal kernels for FastConformer subsampler, conv module, and cross-KV."""
 
-    def __init__(self, dec_eps: float) -> None:
+    def __init__(self, enc_hidden: int, dec_layers_n: int, dec_eps: float) -> None:
+        if enc_hidden % 32 != 0:
+            raise ValueError(f"enc_hidden must be divisible by 32, got {enc_hidden}")
+        self.enc_hidden = enc_hidden
+        self.dec_layers_n = dec_layers_n
+
         self._c0c2 = mx.fast.metal_kernel(
             name="sub_c0c2_1x4",
             input_names=["mel", "c0_w", "c0_b", "c2_w", "c2_b"],
@@ -256,17 +252,27 @@ class EncoderMetalKernels:
             output_names=["out"],
             source=_SUB_C6_SILU_TR_SRC,
         )
+        glu_src = _ENC_GLU_DW1D_T64_TMPL.replace("__C__", str(enc_hidden)).replace("__2C__", str(2 * enc_hidden))
         self._glu_dw1d = mx.fast.metal_kernel(
-            name="enc_glu_dw1d_t64",
+            name=f"enc_glu_dw1d_t64_c{enc_hidden}",
             input_names=["ab", "ab_b", "dw_w", "dw_b"],
             output_names=["out"],
-            source=_ENC_GLU_DW1D_T64_SRC,
+            source=glu_src,
+        )
+
+        # Dynamically generate DO_LAYER calls for dec_layers_n (4 for nano, 8 for 2.0)
+        ckv_outputs = [name for i in range(dec_layers_n) for name in (f"ck{i}", f"cv{i}")]
+        layer_calls = "\n".join(f"    DO_LAYER({i}, ck{i}, cv{i});" for i in range(dec_layers_n))
+        ckv_src = (
+            _CROSS_KV_NORM_TR_HEADER.replace("__DEC_EPS__", f"{dec_eps:.17g}")
+            + layer_calls
+            + "\n    #undef DO_LAYER\n"
         )
         self._cross_kv = mx.fast.metal_kernel(
-            name="enc_cross_kv_norm_tr",
+            name=f"enc_cross_kv_norm_tr_l{dec_layers_n}",
             input_names=["all_kv", "k_norms"],
-            output_names=["ck0", "cv0", "ck1", "cv1", "ck2", "cv2", "ck3", "cv3"],
-            source=_CROSS_KV_NORM_TR_TMPL.replace("__DEC_EPS__", f"{dec_eps:.17g}"),
+            output_names=ckv_outputs,
+            source=ckv_src,
         )
 
     def sub_c0c2(
@@ -308,18 +314,19 @@ class EncoderMetalKernels:
         return self._glu_dw1d(
             inputs=[ab, ab_b, dw_w, dw_b],
             template=[("T", mx.bfloat16)],
-            grid=(768, grid_y, 1),
+            grid=(self.enc_hidden, grid_y, 1),
             threadgroup=(32, 8, 1),
-            output_shapes=[(t, 768)],
+            output_shapes=[(t, self.enc_hidden)],
             output_dtypes=[mx.bfloat16],
         )[0]
 
     def cross_kv_norm_tr(self, all_kv: mx.array, k_norms: mx.array, t: int) -> list[mx.array]:
+        n_out = 2 * self.dec_layers_n
         return self._cross_kv(
             inputs=[all_kv, k_norms],
             template=[("T", mx.bfloat16)],
             grid=(32, 8, t),
             threadgroup=(32, 8, 1),
-            output_shapes=[(1, 8, t, 128)] * 8,
-            output_dtypes=[mx.bfloat16] * 8,
+            output_shapes=[(1, 8, t, 128)] * n_out,
+            output_dtypes=[mx.bfloat16] * n_out,
         )

@@ -1,4 +1,4 @@
-"""Native Apple MLX BF16 implementation of CohereAsrV2ForConditionalGeneration."""
+"""Unified native Apple MLX BF16 implementation of CohereAsrV2ForConditionalGeneration (nano & 2.0)."""
 
 from __future__ import annotations
 
@@ -24,7 +24,6 @@ def _fold_bn_into_dw_conv(
 ) -> tuple[mx.array, mx.array]:
     """Fold PyTorch BatchNorm1d exactly into depthwise Conv1d in float32, return coalesced (K, C) BF16."""
     scale = bn_w.astype(mx.float32) * mx.rsqrt(bn_var.astype(mx.float32) + eps)
-    # dw_w is (C, 1, K) -> fold -> (C, K) -> transpose to coalesced (K, C)
     w_fused = mx.contiguous((dw_w.astype(mx.float32) * scale[:, None, None]).squeeze(1).T.astype(mx.bfloat16))
     b_fused = ((dw_b.astype(mx.float32) - bn_mean.astype(mx.float32)) * scale + bn_b.astype(mx.float32)).astype(
         mx.bfloat16
@@ -44,18 +43,18 @@ class SubsamplerWeights:
     conv5_b: mx.array
     conv6_w: mx.array    # (256, 256) contiguous NN
     conv6_b: mx.array
-    out_w: mx.array      # (4096, 768) contiguous NN
+    out_w: mx.array      # (4096, D_e) contiguous NN
     out_b: mx.array
 
 
 @dataclass
 class EncFFNWeights:
     norm: mx.array
-    gate_w: mx.array     # (768, 2304) contiguous NN
+    gate_w: mx.array     # (D_e, I_e) contiguous NN
     gate_b: mx.array
-    up_w: mx.array       # (768, 2304) contiguous NN
+    up_w: mx.array       # (D_e, I_e) contiguous NN
     up_b: mx.array
-    down_w: mx.array     # (2304, 768) contiguous NN
+    down_w: mx.array     # (I_e, D_e) contiguous NN
     down_b: mx.array
 
 
@@ -63,19 +62,19 @@ class EncFFNWeights:
 class EncoderLayerWeights:
     ff1: EncFFNWeights
     norm_sa: mx.array
-    sa_q_w: mx.array     # (768, 768) contiguous NN
-    sa_k_w: mx.array     # (768, 768) contiguous NN
-    sa_v_w: mx.array     # (768, 768) contiguous NN
+    sa_q_w: mx.array     # (D_e, D_e) contiguous NN
+    sa_k_w: mx.array     # (D_e, D_e) contiguous NN
+    sa_v_w: mx.array     # (D_e, D_e) contiguous NN
     sa_q_norm: mx.array
     sa_k_norm: mx.array
-    sa_out_w: mx.array   # (768, 768) contiguous NN
+    sa_out_w: mx.array   # (D_e, D_e) contiguous NN
     sa_out_b: mx.array
     norm_conv: mx.array
-    conv_pw1_w: mx.array # (768, 1536) fused pw1_a|pw1_b contiguous NN
-    conv_pw1_b: mx.array # (1536,)
-    conv_dw_w: mx.array  # (9, 768) coalesced for Metal glu_dw1d
+    conv_pw1_w: mx.array # (D_e, 2*D_e) fused pw1_a|pw1_b contiguous NN
+    conv_pw1_b: mx.array # (2*D_e,)
+    conv_dw_w: mx.array  # (9, D_e) coalesced for Metal glu_dw1d
     conv_dw_b: mx.array
-    conv_pw2_w: mx.array # (768, 768) contiguous NN
+    conv_pw2_w: mx.array # (D_e, D_e) contiguous NN
     conv_pw2_b: mx.array
     ff2: EncFFNWeights
 
@@ -83,31 +82,36 @@ class EncoderLayerWeights:
 @dataclass
 class DecoderLayerWeights:
     self_norm: mx.array
-    self_q_w: mx.array     # (1024, 1024)
-    self_k_w: mx.array     # (512, 1024)
-    self_v_w: mx.array     # (512, 1024)
+    self_q_w: mx.array
+    self_k_w: mx.array
+    self_v_w: mx.array
     self_q_norm: mx.array
     self_k_norm: mx.array
     self_o_w: mx.array
     cross_norm: mx.array
     cross_q_w: mx.array
-    cross_k_w: mx.array    # (1024, 1024)
-    cross_v_w: mx.array    # (1024, 1024)
+    cross_k_w: mx.array
+    cross_v_w: mx.array
     cross_q_norm: mx.array
     cross_k_norm: mx.array
     cross_o_w: mx.array
     ffn_norm: mx.array
-    ffn_gate_w: mx.array   # (3072, 1024)
-    ffn_up_w: mx.array     # (3072, 1024)
+    ffn_gate_w: mx.array
+    ffn_up_w: mx.array
     ffn_down_w: mx.array
 
 
 class CohereAsrV2MLXModel:
-    """Native MLX BF16 CohereAsrV2 encoder-decoder model."""
+    """Unified native MLX BF16 CohereAsrV2 model supporting both nano (456M) and 2.0 (2.1B)."""
 
-    def __init__(self, model_path: str | Path) -> None:
-        # Cap Metal buffer cache to prevent multi-GB bloat across variable-length utterances
-        mx.set_cache_limit(512 * 1024 * 1024)
+    def __init__(
+        self,
+        model_path: str | Path,
+        cache_limit_mb: int = 512,
+        init_kv_cache_len: int = 80,
+    ) -> None:
+        mx.set_cache_limit(int(cache_limit_mb) * 1024 * 1024)
+        self.init_kv_cache_len = int(init_kv_cache_len)
 
         root = Path(model_path)
         cfg = json.loads((root / "config.json").read_text(encoding="utf-8"))
@@ -137,14 +141,14 @@ class CohereAsrV2MLXModel:
         self.dec_rope_base = float(dec_cfg["rope_parameters"]["rope_theta"])
         self.eos_token_id = int(cfg["eos_token_id"])
 
+        c = self.sub_channels
+        assert self.num_mel_bins == 128 and c == 256 and self.enc_hidden % 32 == 0
+        assert int(enc_cfg["conv_kernel_size"]) == 9
+        assert self.dec_heads == 8 and self.dec_head_dim == 128 and self.dec_hidden == 1024
+
         raw = mx.load(str(root / "model.safetensors"))
         bf16 = lambda key: raw[key].astype(mx.bfloat16)
         nn_w = lambda key: mx.contiguous(raw[key].astype(mx.bfloat16).T)
-
-        c = self.sub_channels
-        assert self.num_mel_bins == 128 and c == 256 and self.enc_hidden == 768
-        assert int(enc_cfg["conv_kernel_size"]) == 9 and self.dec_layers_n == 4
-        assert self.dec_heads == 8 and self.dec_head_dim == 128
 
         self.subsampler = SubsamplerWeights(
             conv0_w9c=mx.contiguous(bf16("encoder.pre_encode.conv.0.weight").reshape(c, 9).T),
@@ -163,7 +167,6 @@ class CohereAsrV2MLXModel:
 
         def load_ffn(prefix: str, idx: int) -> EncFFNWeights:
             fp = f"{prefix}.feed_forward{idx}"
-            # Fold residual scale (0.5, exact power of 2 in BF16) into down projection, store contiguous NN
             down_w = mx.contiguous((raw[f"{fp}.down_proj.weight"].astype(mx.float32) * ff_scale_f).astype(mx.bfloat16).T)
             down_b = (raw[f"{fp}.down_proj.bias"].astype(mx.float32) * ff_scale_f).astype(mx.bfloat16)
             return EncFFNWeights(
@@ -242,8 +245,8 @@ class CohereAsrV2MLXModel:
                 )
             )
 
-        # Packed batched cross-KV projection weights (8, 1024, 1024) NN and stacked K-norms (4, 128)
-        self.cross_kv_w_b8 = mx.contiguous(
+        # Packed batched cross-KV weights (2*L_d, 1024, 1024) NN and stacked K-norms (L_d, 128)
+        self.cross_kv_w_batched = mx.contiguous(
             mx.stack([w.T for dl in self.decoder_layers for w in (dl.cross_k_w, dl.cross_v_w)], axis=0)
         )
         self.cross_k_norms = mx.contiguous(mx.stack([dl.cross_k_norm for dl in self.decoder_layers], axis=0))
@@ -251,10 +254,9 @@ class CohereAsrV2MLXModel:
         # Pre-allocated int32 scalar offsets to avoid per-step array allocation in decode loop
         self._offsets = [mx.array(i, dtype=mx.int32) for i in range(512)]
 
-        # Materialize all packed/folded weights and release raw safetensors dict
         to_eval: list[mx.array] = [
             self.enc_ff_scale, self.enc_final_norm, self.encoder_bridge, self.embed_w, self.dec_final_norm,
-            self.cross_kv_w_b8, self.cross_k_norms,
+            self.cross_kv_w_batched, self.cross_k_norms,
             *self._offsets,
             *self.subsampler.__dict__.values(),
         ]
@@ -267,13 +269,17 @@ class CohereAsrV2MLXModel:
         del raw
         mx.clear_cache()
 
-        # Custom Metal kernels + 25 shapeless-compiled 2D NN encoder blocks interleaved with 24 Metal glu_dw1d calls
-        self._metal = EncoderMetalKernels(dec_eps=self.dec_eps)
+        # Custom Metal kernels + shapeless-compiled 2D NN encoder blocks interleaved with Metal glu_dw1d
+        self._metal = EncoderMetalKernels(
+            enc_hidden=self.enc_hidden,
+            dec_layers_n=self.dec_layers_n,
+            dec_eps=self.dec_eps,
+        )
         sub = self.subsampler
         enc_layers = self.encoder_layers
         enc_final_norm = self.enc_final_norm
         enc_bridge = self.encoder_bridge
-        cross_kv_w_b8 = self.cross_kv_w_b8
+        cross_kv_w_batched = self.cross_kv_w_batched
         enc_eps = self.enc_eps
         h_n, h_d, enc_scale, rope_base = self.enc_heads, self.enc_head_dim, self.enc_scale, self.enc_rope_base
 
@@ -315,7 +321,7 @@ class CohereAsrV2MLXModel:
                 x = x + (h_dw @ ll.conv_pw2_w + ll.conv_pw2_b)
                 x = _do_ffn(x, ll.ff2)
                 enc_proj = mx.fast.rms_norm(x, enc_final_norm, enc_eps) @ enc_bridge
-                return mx.expand_dims(enc_proj, 0) @ cross_kv_w_b8
+                return mx.expand_dims(enc_proj, 0) @ cross_kv_w_batched
             return mx.compile(_tail, shapeless=True)
 
         self._enc_head = _make_head(enc_layers[0])
@@ -358,13 +364,13 @@ class CohereAsrV2MLXModel:
         )
         sa_mask = "causal" if prompt_len > 1 else None
 
-        def _dec_prefill(p_arr, ck0, cv0, ck1, cv1, ck2, cv2, ck3, cv3):
+        def _dec_prefill(p_arr, *flat_cross_kv):
             x = embed_w[p_arr]  # (P, 1024)
-            cks, cvs = [ck0, ck1, ck2, ck3], [cv0, cv1, cv2, cv3]
-            kcs: list[mx.array] = []
-            vcs: list[mx.array] = []
+            out_kv: list[mx.array] = []
 
             for i, l in enumerate(dec_layers):
+                ck = flat_cross_kv[2 * i]
+                cv = flat_cross_kv[2 * i + 1]
                 h = mx.fast.rms_norm(x, l.self_norm, dec_eps)
                 q = mx.fast.rms_norm((h @ l.self_q_w.T).reshape(1, prompt_len, dec_heads, dec_hd), l.self_q_norm, dec_eps).transpose(0, 2, 1, 3)
                 k = mx.fast.rms_norm((h @ l.self_k_w.T).reshape(1, prompt_len, dec_kv_heads, dec_hd), l.self_k_norm, dec_eps).transpose(0, 2, 1, 3)
@@ -372,17 +378,17 @@ class CohereAsrV2MLXModel:
                 q = mx.fast.rope(q, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=0)
                 k = mx.fast.rope(k, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=0)
                 if zero_pad is not None:
-                    kcs.append(mx.concatenate([k, zero_pad], axis=2))
-                    vcs.append(mx.concatenate([v, zero_pad], axis=2))
+                    out_kv.append(mx.concatenate([k, zero_pad], axis=2))
+                    out_kv.append(mx.concatenate([v, zero_pad], axis=2))
                 else:
-                    kcs.append(k)
-                    vcs.append(v)
+                    out_kv.append(k)
+                    out_kv.append(v)
                 sa = mx.fast.scaled_dot_product_attention(q, k, v, scale=dec_scale, mask=sa_mask)
                 x = mx.addmm(x, sa.transpose(0, 2, 1, 3).reshape(prompt_len, dec_hidden), l.self_o_w.T)
 
                 h = mx.fast.rms_norm(x, l.cross_norm, dec_eps)
                 cq = mx.fast.rms_norm((h @ l.cross_q_w.T).reshape(1, prompt_len, dec_heads, dec_hd), l.cross_q_norm, dec_eps).transpose(0, 2, 1, 3)
-                ca = mx.fast.scaled_dot_product_attention(cq, cks[i], cvs[i], scale=dec_scale)
+                ca = mx.fast.scaled_dot_product_attention(cq, ck, cv, scale=dec_scale)
                 x = mx.addmm(x, ca.transpose(0, 2, 1, 3).reshape(prompt_len, dec_hidden), l.cross_o_w.T)
 
                 h = mx.fast.rms_norm(x, l.ffn_norm, dec_eps)
@@ -391,7 +397,7 @@ class CohereAsrV2MLXModel:
             last_x = mx.take(x, last_idx, axis=0).reshape(1, dec_hidden)
             last_h = mx.fast.rms_norm(last_x, final_norm, dec_eps)
             next_tok = mx.argmax((last_h @ embed_w.T)[0], axis=-1)
-            return next_tok, kcs[0], vcs[0], kcs[1], vcs[1], kcs[2], vcs[2], kcs[3], vcs[3]
+            return (next_tok, *out_kv)
 
         fn = mx.compile(_dec_prefill, shapeless=True)
         self._prefill_cache[key] = fn
@@ -406,37 +412,41 @@ class CohereAsrV2MLXModel:
         mx.eval(pos_row)
 
         dec_layers, embed_w, final_norm = self.decoder_layers, self.embed_w, self.dec_final_norm
+        n_layers = self.dec_layers_n
         dec_eps, dec_scale, dec_rope = self.dec_eps, self.dec_scale, self.dec_rope_base
         dec_hidden, dec_heads, dec_kv_heads, dec_hd = (
             self.dec_hidden, self.dec_heads, self.dec_kv_heads, self.dec_head_dim,
         )
 
-        def _dec_step(
-            tok,
-            kc0, vc0, kc1, vc1, kc2, vc2, kc3, vc3,
-            ck0, cv0, ck1, cv1, ck2, cv2, ck3, cv3,
-            offset,
-        ):
+        def _dec_step(tok, offset, *flat_state):
+            # flat_state = [kc0, vc0, ..., kc{L-1}, vc{L-1}, ck0, cv0, ..., ck{L-1}, cv{L-1}]
             x = embed_w[tok].reshape(1, dec_hidden)
-            kcs, vcs = [kc0, kc1, kc2, kc3], [vc0, vc1, vc2, vc3]
-            cks, cvs = [ck0, ck1, ck2, ck3], [cv0, cv1, cv2, cv3]
             mask = pos_row <= offset
+            ck_offset = 2 * n_layers
+            new_kv: list[mx.array] = []
 
             for i, l in enumerate(dec_layers):
+                kc = flat_state[2 * i]
+                vc = flat_state[2 * i + 1]
+                ck = flat_state[ck_offset + 2 * i]
+                cv = flat_state[ck_offset + 2 * i + 1]
+
                 h = mx.fast.rms_norm(x, l.self_norm, dec_eps)
                 q = mx.fast.rms_norm((h @ l.self_q_w.T).reshape(1, dec_heads, 1, dec_hd), l.self_q_norm, dec_eps)
                 k = mx.fast.rms_norm((h @ l.self_k_w.T).reshape(1, dec_kv_heads, 1, dec_hd), l.self_k_norm, dec_eps)
                 v = (h @ l.self_v_w.T).reshape(1, dec_kv_heads, 1, dec_hd)
                 q = mx.fast.rope(q, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=offset)
                 k = mx.fast.rope(k, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=offset)
-                kcs[i] = mx.slice_update(kcs[i], k, offset, axes=[2])
-                vcs[i] = mx.slice_update(vcs[i], v, offset, axes=[2])
-                sa = mx.fast.scaled_dot_product_attention(q, kcs[i], vcs[i], scale=dec_scale, mask=mask).reshape(1, dec_hidden)
+                kc = mx.slice_update(kc, k, offset, axes=[2])
+                vc = mx.slice_update(vc, v, offset, axes=[2])
+                new_kv.append(kc)
+                new_kv.append(vc)
+                sa = mx.fast.scaled_dot_product_attention(q, kc, vc, scale=dec_scale, mask=mask).reshape(1, dec_hidden)
                 x = mx.addmm(x, sa, l.self_o_w.T)
 
                 h = mx.fast.rms_norm(x, l.cross_norm, dec_eps)
                 cq = mx.fast.rms_norm((h @ l.cross_q_w.T).reshape(1, dec_heads, 1, dec_hd), l.cross_q_norm, dec_eps)
-                ca = mx.fast.scaled_dot_product_attention(cq, cks[i], cvs[i], scale=dec_scale).reshape(1, dec_hidden)
+                ca = mx.fast.scaled_dot_product_attention(cq, ck, cv, scale=dec_scale).reshape(1, dec_hidden)
                 x = mx.addmm(x, ca, l.cross_o_w.T)
 
                 h = mx.fast.rms_norm(x, l.ffn_norm, dec_eps)
@@ -444,14 +454,14 @@ class CohereAsrV2MLXModel:
 
             h = mx.fast.rms_norm(x, final_norm, dec_eps)
             next_tok = mx.argmax((h @ embed_w.T)[0], axis=-1)
-            return next_tok, kcs[0], vcs[0], kcs[1], vcs[1], kcs[2], vcs[2], kcs[3], vcs[3]
+            return (next_tok, *new_kv)
 
         fn = mx.compile(_dec_step, shapeless=True)
         self._dec_step_cache[cache_len] = fn
         return fn
 
     def encode(self, input_features: mx.array, valid_len: int | None = None) -> list[tuple[mx.array, mx.array]]:
-        """Run Metal-fused subsampler + 24 Conformer blocks + batched cross-KV precomputation."""
+        """Run Metal-fused subsampler + N Conformer blocks + batched cross-KV precomputation."""
         mel = input_features[:, :valid_len, :] if (valid_len is not None and valid_len < input_features.shape[1]) else input_features
         mel = mx.contiguous(mel)
 
@@ -517,21 +527,21 @@ class CohereAsrV2MLXModel:
         cross_kv: list[tuple[mx.array, mx.array]],
         max_new_tokens: int = 256,
     ) -> list[int]:
-        """Run compiled 4-layer prefill + compiled greedy decode with growing KV cache (80->264) and 1-token async pipelining."""
+        """Run compiled L-layer prefill + compiled greedy decode with growing KV cache and 1-token async pipelining."""
         prompt_len = len(prompt_ids)
         if max_new_tokens <= 0:
             return list(prompt_ids)
 
         needed = prompt_len + max_new_tokens
         max_cache = 264 if needed <= 264 else ((needed + 63) // 64) * 64
-        init_cache = 80
+        init_cache = self.init_kv_cache_len
         cache_len = init_cache if (init_cache > prompt_len and init_cache < max_cache) else max_cache
 
-        (ck0, cv0), (ck1, cv1), (ck2, cv2), (ck3, cv3) = cross_kv
+        flat_cross_kv = tuple(arr for kv in cross_kv for arr in kv)
         prefill_fn = self._get_compiled_prefill(prompt_len, cache_len)
-        next_tok, kc0, vc0, kc1, vc1, kc2, vc2, kc3, vc3 = prefill_fn(
-            self._get_prompt_array(prompt_ids), ck0, cv0, ck1, cv1, ck2, cv2, ck3, cv3,
-        )
+        pf_out = prefill_fn(self._get_prompt_array(prompt_ids), *flat_cross_kv)
+        next_tok = pf_out[0]
+        kv_state = pf_out[1:]
         mx.async_eval(next_tok)
 
         dec_step_fn = self._get_compiled_dec_step(cache_len)
@@ -543,24 +553,14 @@ class CohereAsrV2MLXModel:
                 if offset >= cache_len:
                     new_cache = max_cache if offset < max_cache else ((offset + 64) // 64) * 64
                     pad_spec = [(0, 0), (0, 0), (0, new_cache - cache_len), (0, 0)]
-                    kc0 = mx.pad(kc0, pad_spec)
-                    vc0 = mx.pad(vc0, pad_spec)
-                    kc1 = mx.pad(kc1, pad_spec)
-                    vc1 = mx.pad(vc1, pad_spec)
-                    kc2 = mx.pad(kc2, pad_spec)
-                    vc2 = mx.pad(vc2, pad_spec)
-                    kc3 = mx.pad(kc3, pad_spec)
-                    vc3 = mx.pad(vc3, pad_spec)
+                    kv_state = tuple(mx.pad(arr, pad_spec) for arr in kv_state)
                     cache_len = new_cache
                     dec_step_fn = self._get_compiled_dec_step(cache_len)
 
                 off_arr = offsets[offset] if offset < len(offsets) else mx.array(offset, dtype=mx.int32)
-                queued_tok, kc0, vc0, kc1, vc1, kc2, vc2, kc3, vc3 = dec_step_fn(
-                    next_tok,
-                    kc0, vc0, kc1, vc1, kc2, vc2, kc3, vc3,
-                    ck0, cv0, ck1, cv1, ck2, cv2, ck3, cv3,
-                    off_arr,
-                )
+                step_out = dec_step_fn(next_tok, off_arr, *kv_state, *flat_cross_kv)
+                queued_tok = step_out[0]
+                kv_state = step_out[1:]
                 mx.async_eval(queued_tok)
             else:
                 queued_tok = None
