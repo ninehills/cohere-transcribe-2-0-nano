@@ -1,57 +1,37 @@
 # Unified Engine & Model Comparison: `cohere-transcribe-2.0-nano` vs `cohere-transcribe-2.0`
 
-## 1. Unified Inference Engine & Single CLI
+## 1. Distribution & Unified CLI (`cohere-asr-mlx`)
 
-Both `CohereLabs/cohere-transcribe-2.0-nano` (456M) and `CohereLabs/cohere-transcribe-2.0` (2.1B) share a single, zero-PyTorch native Apple MLX BF16 inference engine (`src/cohere_asr_opt/`) with config-driven custom Apple Metal kernels and preset loading:
+- **Runtime dependencies**: **`mlx` + `numpy` ONLY** (4 packages total in an isolated venv: `cohere-asr-mlx`, `mlx`, `mlx-metal`, `numpy`).
+- **Audio & Tokenizer**: stdlib `wave` + macOS `/usr/bin/afconvert` (`.wav/.m4a/.mp3/.aac/.flac/.mp4`) and pure-Python `SimpleTokenizer` (`240/240` exact decode parity vs HF `tokenizers` on both models).
+- **Automatic Long-Audio Pipeline**: `<= 30s` uses zero-overhead `B=1` fast path; `> 30s` runs pure-NumPy adaptive-noise DP pause segmentation (`2.76 ms` for 10 min audio, 0 mid-sentence cuts) + automatic batched concurrent GPU decoding (`B <= 8` for `2.0`, `B <= 12` for `nano`) with exact `cross_mask` (`8/8` exact token parity vs sequential `B=1`).
 
-- **Single CLI**: `./bin/cohere-asr` (or `PYTHONPATH=src .venv/bin/python -m cohere_asr_opt`)
-- **Presets (`src/cohere_asr_opt/presets.py`)**:
-  - `--preset nano` -> `CohereLabs/cohere-transcribe-2.0-nano` (24L×768 FastConformer + 4L×1024 GQA Decoder, 512 MB Metal cache cap)
-  - `--preset 2.0` -> `CohereLabs/cohere-transcribe-2.0` (48L×1280 FastConformer + 8L×1024 GQA Decoder, 512 MB Metal cache cap)
+## 2. Single-Concurrency Comparison (Apple M5, 240 EN+ZH FLEURS Utterances, 2,606.66s Audio)
 
-### Quick Usage Examples
+| Model / Mode | EN WER | ZH CER | Avg Err | 16-samp `top1` | Active Mem | Warm Load | RTFx | Pure Dec tok/s | vs HF MPS |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| `nano` HF MPS `bf16` (Baseline) | 3.949% | 8.396% | 6.172% | ref | ~1.0 GB | ~2.5 s | 93.85x | 490 | 1.00x |
+| **`nano` MLX `bf16`** (default preset) | **3.986%** | **8.374%** | **6.180%** | **1.0000** | 0.89 GB | **0.08 s** | **135.20x** | **678** | **1.44x** |
+| `2.0` HF MPS `bf16` (Baseline) | 3.310% | 5.862% | 4.586% | ref | ~4.4 GB | 4.75 s | 42.66x | 285 | 1.00x |
+| `2.0-bf16` MLX `bf16` | 3.272% | 5.862% | 4.567% | 1.0000 | 4.26 GB | 0.38 s | 55.22x | 361 | 1.29x |
+| **`2.0-q8`** MLX (`Enc Q8 + Dec Q8`) | **3.234%** | **5.928%** | **4.581%** | **1.0000** | 2.27 GB | **0.10 s** | **81.02x** | 634 | **1.90x** |
+| **`2.0`** MLX **`q8-q6`** (default preset) | **3.310%** | **5.950%** | **4.630%** | **1.0000** | 2.23 GB | **0.10 s** | **91.16x** | **779** | **2.14x** |
+| **`2.0-q8-q4`** MLX (`Enc Q8 + Dec Q4`) | 3.347% | 6.060% | 4.704% | 0.9971 | 2.20 GB | **0.10 s** | **101.40x** | **1,024** | **2.38x** |
+| **`2.0-q4`** MLX (`Enc Q4 + Dec Q4`) | 3.385% | 6.016% | 4.700% | 0.9928 | **1.28 GB** | **0.07 s** | **100.42x** | **1,025** | **2.35x** |
 
-```bash
-# List presets
-./bin/cohere-asr --list-presets
+*(Quantized single-utt RTFx measured unthrottled on identical 48-utterance 524s slice matching BF16 `55.22x`; EN WER, ZH CER, and 16-sample logits measured on full 240 utterances.)*
 
-# Transcribe with nano (fastest, ~135x real-time)
-./bin/cohere-asr --preset nano data/eval_bilingual/audio/fleurs_zh_000.wav --language zh --stats
+## 3. Long-Audio Smart Segmentation & Auto-Batched Concurrent Recognition
 
-# Transcribe with 2.0 (highest accuracy, ~56x real-time)
-./bin/cohere-asr --preset 2.0 data/eval_bilingual/audio/fleurs_en_000.wav --language auto --mode clean --json
-```
+Stitched real FLEURS multi-sentence streams (**EN 149.5s / 16 sentences -> 7 chunks**; **ZH 205.8s / 16 sentences -> 8 chunks**):
+- **Cut Accuracy**: **100%** of DP cut points landed cleanly inside real inter-sentence pauses (`>= 380 ms`, **0 mid-sentence cuts**), both on clean pauses and with `-40 dB` continuous background noise.
+- **Batched vs Sequential Parity**: **8/8** exact token & text match across all tested presets (`nano`, `2.0`, `2.0-bf16`, `2.0-q8-q4`).
 
-## 2. Side-by-Side Comparison on Apple M5 (240 Bilingual FLEURS Utterances, 2,606.66s Audio, `batch_size=1`, BF16)
-
-### Accuracy & Numerical Fidelity
-
-| Metric | `2.0-nano` (HF MPS) | `2.0-nano` (Unified MLX) | `2.0` (HF MPS) | `2.0` (Unified MLX) | `2.0` vs `nano` Delta |
-| --- | ---: | ---: | ---: | ---: | ---: |
-| Active ASR Params | 442.5 M | 442.5 M | 2,124.3 M | 2,124.3 M | 4.80x |
-| **English WER** (120 utts, 2,659 words) | 3.949% | **3.986%** (`+0.037`) | 3.310% | **3.272%** (`-0.038`) | **-0.714 pts (-17.9% rel.)** |
-| **Chinese CER** (120 utts, 4,538 chars) | 8.396% | **8.374%** (`-0.022`) | 5.862% | **5.862%** (`0.000`) | **-2.512 pts (-30.0% rel.)** |
-| **Bilingual Avg Error** | 6.172% | **6.180%** | 4.586% | **4.567%** | **-1.613 pts (-26.1% rel.)** |
-| Teacher-Forced `mean_kl` (16 clips) | 0.0 (ref) | **2.54e-4** | 0.0 (ref) | **8.10e-5** | — |
-| Teacher-Forced `top1_agreement` | 1.0000 | **1.0000** (709/709) | 1.0000 | **1.0000** (692/692) | — |
-
-### Single-Concurrency Performance (`batch_size=1`, Apple M5 10-Core GPU, 32 GB Unified Memory)
-
-| Metric | `2.0-nano` HF MPS | `2.0-nano` Unified MLX | `2.0` HF MPS | `2.0` Unified MLX |
-| --- | ---: | ---: | ---: | ---: |
-| **Throughput (RTFx, median)** | 93.851x | **135.199x** (**+44.1%**) | 42.662x | **55.223x** (Run 1: **56.222x**, **+31.8%**) |
-| **Achievable BF16 SOL (RTFx)** | 184.49x | 184.49x | 82.14x | 82.14x |
-| **% of Achievable BF16 SOL** | 50.9% | **73.3%** | 51.9% | **67.2% (68.4% cool)** |
-| Total Wall Time (240 utts / 43.4 min audio) | 27.775 s | **19.280 s** | 61.101 s | **47.202 s** (Run 1: **46.364 s**) |
-| Utterance Latency (mean / p50 / p99) | 115.7 / 107.3 / 275.6 ms | **80.3 / 74.3 / 198.3 ms** | 254.6 / 237.4 / 562.2 ms | **193.2 / 178.8 / 439.8 ms** |
-| Stage: Preprocessing (`prep_s`) | 0.887 s | **0.168 s** (**5.3x**) | 0.905 s | **0.150 s** (**6.0x**) |
-| Stage: Encoder + Cross-KV (`enc_s`) | 7.028 s | **4.343 s** (**1.62x**) | 24.108 s | **17.832 s** (**1.35x**) |
-| Stage: Decoder (`dec_s` / `tok/s`) | 20.977 s (`490 tok/s`) | **15.157 s (`678 tok/s`)** | 35.997 s (`285 tok/s`) | **28.443 s (`361 tok/s`)** |
-| Cold Model Load Time | ~2.5 s | **~0.25 s** | 4.745 s | **0.459 s** (**10.3x**) |
-| Active Unified Memory (+ Cache) | ~1.0 GB | **~0.9 GB (+0.5 GB cap)** | ~4.4 GB | **~4.3 GB (+0.5 GB cap)** |
-| Runtime Dependencies | PyTorch + Transformers | **MLX + NumPy + Tokenizers** | PyTorch + Transformers | **MLX + NumPy + Tokenizers** |
-
-## 3. Practical Tradeoff Takeaway
-
-- **Choose `--preset nano`** when latency or power/memory budget dominates: **2.45x faster** than `2.0` (`135.2x` vs `55.2x` RTFx, `74 ms` p50 per ~10s clip, `< 1.5 GB` total memory) with strong English accuracy (`3.99%` WER).
-- **Choose `--preset 2.0`** when transcription accuracy (especially **Mandarin Chinese**, punctuation, and foreign proper nouns) matters most: cuts Chinese CER by **30.0% relative** (`8.37% -> 5.86%`) and English WER by **17.9% relative** (`3.99% -> 3.27%`), while still running at **56x real-time** (`179 ms` p50 per ~10s clip) with `0.46s` cold startup on Apple M5!
+| Preset | Stream | Seq Chunks RTFx | Auto-Batched RTFx | E2E / Dec Speedup | Indiv Err -> Long Err |
+| --- | --- | ---: | ---: | ---: | --- |
+| **`2.0` (`q8-q6`)** | EN 149.5s (7 chunks) | 102.4x (1.46s) | **145.9x (1.03s)** | **1.42x / 3.38x** | 2.70% -> **1.80–2.10%** |
+| **`2.0` (`q8-q6`)** | ZH 205.8s (8 chunks) | 92.4x (2.23s) | **138.6x (1.49s)** | **1.50x / 3.28x** | 4.54% -> **4.54–4.88%** |
+| **`2.0-q8-q4`** | EN 149.5s (7 chunks) | 113.1x (1.32s) | **152.3x (0.98s)** | **1.35x / 3.03x** | 2.10% -> **1.50%** |
+| **`2.0-q8-q4`** | ZH 205.8s (8 chunks) | 104.5x (1.97s) | **144.0x (1.43s)** | **1.38x / 2.78x** | 4.54% -> **4.88%** |
+| **`nano` (`bf16`)** | EN 149.5s (7 chunks) | 147.6x (1.01s) | **400.6x (0.37s)** | **2.71x / 5.14x** | 3.60% -> **3.90%** |
+| **`nano` (`bf16`)** | ZH 205.8s (8 chunks) | 128.5x (1.60s) | **360.5x (0.57s)** | **2.81x / 4.45x** | 7.58% -> **7.91%** |
