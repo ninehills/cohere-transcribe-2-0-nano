@@ -1,0 +1,6 @@
+{"id": "warmup_en_00", "source_row": 1, "language": "en", "duration_s": 8.76, "num_samples": 140160, "audio_path": "audio/warmup_en_00.wav", "sha256": "ffd32e9953ffb14bed7f4e3a2d037ea7ac7de1ba5ad25d4c0f678fd06b24aab0"}
+{"id": "warmup_en_01", "source_row": 2, "language": "en", "duration_s": 11.46, "num_samples": 183360, "audio_path": "audio/warmup_en_01.wav", "sha256": "b722d537c7eac36e3438f45e609676732ce4526b415d829347485a61030d6922"}
+{"id": "warmup_en_02", "source_row": 6, "language": "en", "duration_s": 10.8, "num_samples": 172800, "audio_path": "audio/warmup_en_02.wav", "sha256": "4cd81b45d5b010d69057bf7503967a9a51436441b590a9d7e6a0e130b2da72f3"}
+{"id": "warmup_zh_00", "source_row": 1, "language": "zh", "duration_s": 8.28, "num_samples": 132480, "audio_path": "audio/warmup_zh_00.wav", "sha256": "d2ff70aa3a9b965bd2cab664852f2b5eb90d02dca4ed9066686d926152ade514"}
+{"id": "warmup_zh_01", "source_row": 2, "language": "zh", "duration_s": 13.86, "num_samples": 221760, "audio_path": "audio/warmup_zh_01.wav", "sha256": "a50269a834d0efd270df29173bbe5f53a1a17184fe3998dabb1a73cbd223fd6a"}
+{"id": "warmup_zh_02", "source_row": 4, "language": "zh", "duration_s": 12.9, "num_samples": 206400, "audio_path": "audio/warmup_zh_02.wav", "sha256": "e98bd3a78fa3eb617164375180940917a8c8a87ce90b0dbffbfff156a009bf17"}

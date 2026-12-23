@@ -1,0 +1,15 @@
+{
+  "eval_count": 240,
+  "en_count": 120,
+  "zh_count": 120,
+  "warmup_count": 6,
+  "total_audio_s": 2606.66,
+  "en_audio_s": 1177.06,
+  "zh_audio_s": 1429.6,
+  "duration_p50_s": 10.1,
+  "duration_p90_s": 16.61,
+  "duration_min_s": 4.5,
+  "duration_max_s": 23.86,
+  "manifest_sha256": "33edacfa18df70e59e4e18595dfc493a4bc632b6b0230d942b230700c89ba72f",
+  "warmup_sha256": "fd0a879e3af7f3423ae18840b6699e8ed55e3cfbeee40a51a79b6ccb00478198"
+}

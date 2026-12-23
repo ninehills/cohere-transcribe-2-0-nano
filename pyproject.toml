@@ -1,0 +1,27 @@
+[project]
+name = "cohere-transcribe-2-0-nano"
+version = "0.1.0"
+description = "Add your description here"
+authors = [
+    { name = "Tao Yang", email = "swulling@gmail.com" }
+]
+requires-python = ">=3.12"
+dependencies = [
+    "jiwer>=4.0.0",
+    "librosa>=1.0.1",
+    "mlx>=0.33.0",
+    "protobuf>=7.37.1",
+    "pyarrow>=27.0.0",
+    "pyyaml>=6.0.5",
+    "scipy>=1.18.1",
+    "sentencepiece>=0.2.3",
+    "soundfile>=0.14.0",
+    "transformers[audio,torch]>=5.27.0",
+]
+
+[project.scripts]
+cohere-transcribe-2-0-nano = "cohere_transcribe_2_0_nano:main"
+
+[build-system]
+requires = ["uv_build>=0.13.7,<0.14.0"]
+build-backend = "uv_build"

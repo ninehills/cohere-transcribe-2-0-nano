@@ -1,0 +1,60 @@
+# sre/contract.yaml: frozen performance & quality contract for CohereLabs/cohere-transcribe-2.0-nano.
+# Changing anything here requires explicit user approval. Optimization workers may never edit this file.
+
+model:
+  name: "CohereLabs/cohere-transcribe-2.0-nano"
+  config: "/Users/cynic/.cache/huggingface/hub/models--CohereLabs--cohere-transcribe-2.0-nano/snapshots/d99838e261282b5198596c33d7a106ca66230ff0/config.json"
+  weights: "CohereLabs/cohere-transcribe-2.0-nano@d99838e261282b5198596c33d7a106ca66230ff0"
+
+precision:
+  weights: "bf16"
+  kv_cache: "bf16"
+  compute: "bf16"
+  allowed_upgrades: ["fp16"]   # lossless 16-bit float formats allowed; sub-16-bit quantization requires explicit user approval
+
+quality:
+  reference: "hf-transformers-mps-bf16"
+  teacher_forced_kl_max: 5.0e-3
+  top1_agreement_min: 0.985
+  task_eval:
+    suite: "fleurs-en-zh-240"
+    max_drop_pts: 0.30         # max allowed WER/CER degradation in percentage points vs BF16 reference
+
+hardware:
+  gpu: "Apple M5 (10-core GPU, Metal 4, 32GB Unified Memory)"
+  count: 1
+  interconnect: "Unified Memory"
+  power_cap_w: null
+  driver: "macOS 27.2.1 (26B131)"
+  toolkit: "MLX 0.33.0 / PyTorch 2.16.0 MPS"
+
+workload:
+  mode: "online"
+  request_fixture: "data/eval_bilingual/manifest.jsonl (sha256:33edacfa18df70e59e4e18595dfc493a4bc632b6b0230d942b230700c89ba72f)"
+  seed: 42
+  concurrency: 1
+  batch_size: 1
+  audio_duration_s: {min: 4.5, p50: 10.1, p90: 16.61, max: 23.86, total: 2606.66}
+  languages: ["en", "zh"]
+  transcript_mode: "verbatim"
+  sampling: "greedy"
+  max_new_tokens: 256
+  slo:
+    eval_wall_s_max: 300       # full evaluation loop must stay well under 5 minutes
+
+validation:
+  build_command: "true"
+  correctness_command: ".venv/bin/python sre/check/verify.py"
+  benchmark_command: ".venv/bin/python sre/bench/run.py --repeats 5"
+
+objective:
+  metric: "rtfx"               # total_audio_s / wall_s (higher is better)
+  lower_is_better: false
+  target_frac_of_achievable_sol: 0.75
+
+budget:
+  max_iterations: 20
+  max_wall_hours: 4
+
+environment:
+  frozen: true                 # no driver/toolkit/framework upgrades, no new dependencies

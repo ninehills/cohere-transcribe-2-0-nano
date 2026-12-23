@@ -1,0 +1,90 @@
+{
+  "model": "CohereLabs/cohere-transcribe-2.0-nano",
+  "hardware": "Apple M5",
+  "params": {
+    "enc_total": 357346048,
+    "proj": 786432,
+    "cross_kv": 8388608,
+    "enc_plus_cross_kv": 366521088,
+    "dec_step_active": 75497472,
+    "lm_head": 16777216,
+    "d_e": 768,
+    "l_e": 24,
+    "d_d": 1024,
+    "l_d": 4,
+    "hq_d": 8,
+    "hkv_d": 4,
+    "hd_d": 128
+  },
+  "theoretical": {
+    "bf16": {
+      "bw_GBps": 153.6,
+      "compute_TFLOPs": 16.0,
+      "ridge_flop_per_byte": 104.2,
+      "weight_bytes": 2.0,
+      "total_audio_s": 2606.66,
+      "total_tokens": 10282,
+      "enc_wall_s": 1.5778,
+      "dec_wall_s": 10.2923,
+      "total_wall_s": 11.8702,
+      "enc_share_pct": 13.3,
+      "dec_share_pct": 86.7,
+      "mean_utt_ms": 49.459,
+      "decode_tok_s": 999.0,
+      "rtfx": 219.6
+    }
+  },
+  "achievable": {
+    "bf16": {
+      "bw_GBps": 128.43,
+      "compute_TFLOPs": 14.02,
+      "ridge_flop_per_byte": 109.1,
+      "weight_bytes": 2.0,
+      "total_audio_s": 2606.66,
+      "total_tokens": 10282,
+      "enc_wall_s": 1.8196,
+      "dec_wall_s": 12.3095,
+      "total_wall_s": 14.1291,
+      "enc_share_pct": 12.9,
+      "dec_share_pct": 87.1,
+      "mean_utt_ms": 58.871,
+      "decode_tok_s": 835.3,
+      "rtfx": 184.49
+    },
+    "what_if_int8_weights": {
+      "bw_GBps": 128.43,
+      "compute_TFLOPs": 14.02,
+      "ridge_flop_per_byte": 109.1,
+      "weight_bytes": 1.0,
+      "total_audio_s": 2606.66,
+      "total_tokens": 10282,
+      "enc_wall_s": 1.7348,
+      "dec_wall_s": 6.2652,
+      "total_wall_s": 8.0,
+      "enc_share_pct": 21.7,
+      "dec_share_pct": 78.3,
+      "mean_utt_ms": 33.333,
+      "decode_tok_s": 1641.1,
+      "rtfx": 325.83
+    },
+    "what_if_int4_weights": {
+      "bw_GBps": 128.43,
+      "compute_TFLOPs": 14.02,
+      "ridge_flop_per_byte": 109.1,
+      "weight_bytes": 0.5,
+      "total_audio_s": 2606.66,
+      "total_tokens": 10282,
+      "enc_wall_s": 1.7348,
+      "dec_wall_s": 3.2431,
+      "total_wall_s": 4.9778,
+      "enc_share_pct": 34.8,
+      "dec_share_pct": 65.2,
+      "mean_utt_ms": 20.741,
+      "decode_tok_s": 3170.5,
+      "rtfx": 523.65
+    },
+    "operating_point": {
+      "rtfx": 184.49
+    }
+  }
+}
