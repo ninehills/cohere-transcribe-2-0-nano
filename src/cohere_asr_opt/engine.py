@@ -1,4 +1,4 @@
-"""Baseline inference engine wrapping official Hugging Face Transformers (BF16 on MPS)."""
+"""Native Apple MLX BF16 inference engine for CohereLabs/cohere-transcribe-2.0-nano."""
 
 from __future__ import annotations
 
@@ -6,9 +6,11 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+import mlx.core as mx
 import numpy as np
-import torch
-from transformers import AutoModelForSpeechSeq2Seq, AutoProcessor
+from transformers import AutoProcessor
+
+from .mlx_model import CohereAsrV2MLXModel
 
 DEFAULT_MODEL_PATH = (
     "/Users/cynic/.cache/huggingface/hub/models--CohereLabs--cohere-transcribe-2.0-nano"
@@ -29,31 +31,53 @@ class TranscribeResult:
 
 
 class CohereTranscribeEngine:
-    """Single-concurrency ASR engine for CohereLabs/cohere-transcribe-2.0-nano."""
+    """Single-concurrency ASR engine for CohereLabs/cohere-transcribe-2.0-nano (MLX BF16)."""
 
-    backend_name: str = "hf-transformers-mps-bf16"
+    backend_name: str = "mlx-bf16"
 
     def __init__(
         self,
         model_path: str = DEFAULT_MODEL_PATH,
-        device: str = "mps",
-        dtype: torch.dtype = torch.bfloat16,
+        device: str = "mlx",
+        dtype: object = mx.bfloat16,
     ) -> None:
         self.model_path = str(Path(model_path))
         self.device = device
         self.dtype = dtype
         self.processor = AutoProcessor.from_pretrained(self.model_path)
-        self.model = (
-            AutoModelForSpeechSeq2Seq.from_pretrained(self.model_path, dtype=self.dtype)
-            .to(self.device)
-            .eval()
-        )
-        # Clear max_length warning conflict so max_new_tokens works cleanly without log spam
-        self.model.generation_config.max_length = None
+        self.feature_extractor = self.processor.feature_extractor
+        self.tokenizer = self.processor.tokenizer
+        self.model = CohereAsrV2MLXModel(self.model_path)
+        self._prompt_cache: dict[tuple[str | None, str], list[int]] = {}
 
     def synchronize(self) -> None:
-        if self.device == "mps":
-            torch.mps.synchronize()
+        mx.synchronize()
+
+    def _get_prompt_ids(self, language: str | None, transcript_mode: str) -> list[int]:
+        key = (language, transcript_mode)
+        prompt_ids = self._prompt_cache.get(key)
+        if prompt_ids is None:
+            prompts = self.processor.apply_transcription_request(
+                np.zeros(1600, dtype=np.float32),
+                language=language,
+                transcript_mode=transcript_mode,
+                tokenize=False,
+            )
+            encoded = self.tokenizer(prompts, add_special_tokens=False)
+            prompt_ids = [int(self.processor.decoder_start_token_id)] + [int(t) for t in encoded["input_ids"][0]]
+            self._prompt_cache[key] = prompt_ids
+        return prompt_ids
+
+    def _extract_features(self, waveform: np.ndarray) -> tuple[mx.array, int]:
+        feats = self.feature_extractor(
+            [waveform],
+            sampling_rate=16000,
+            return_attention_mask=True,
+            return_tensors="pt",
+        )
+        input_features = mx.array(feats["input_features"].numpy(), dtype=mx.bfloat16)
+        valid_len = int(feats["attention_mask"][0].sum().item())
+        return input_features, valid_len
 
     def transcribe_one(
         self,
@@ -64,52 +88,29 @@ class CohereTranscribeEngine:
         measure_stages: bool = False,
     ) -> TranscribeResult:
         t0 = time.perf_counter()
-        inputs = self.processor.apply_transcription_request(
-            waveform,
-            language=language,
-            transcript_mode=transcript_mode,
-        )
-        inputs = inputs.to(self.device, dtype=self.dtype)
-        prompt_len = int(inputs["decoder_input_ids"].shape[1])
+        prompt_ids = self._get_prompt_ids(language, transcript_mode)
+        prompt_len = len(prompt_ids)
+        input_features, valid_len = self._extract_features(waveform)
 
         if measure_stages:
-            self.synchronize()
             t_prep = time.perf_counter()
-            with torch.inference_mode():
-                encoder_outputs = self.model.model.encoder(
-                    inputs["input_features"],
-                    attention_mask=inputs["attention_mask"],
-                )
-            self.synchronize()
+            cross_kv = self.model.encode(input_features, valid_len=valid_len)
+            mx.eval(*[arr for kv in cross_kv for arr in kv])
             t_enc = time.perf_counter()
-            with torch.inference_mode():
-                out_ids = self.model.generate(
-                    encoder_outputs=encoder_outputs,
-                    attention_mask=inputs["attention_mask"],
-                    decoder_input_ids=inputs["decoder_input_ids"],
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                )
+            token_ids = self.model.greedy_decode(prompt_ids, cross_kv, max_new_tokens=max_new_tokens)
             self.synchronize()
             t_dec = time.perf_counter()
             prep_ms = (t_prep - t0) * 1e3
             enc_ms = (t_enc - t_prep) * 1e3
             dec_ms = (t_dec - t_enc) * 1e3
         else:
-            with torch.inference_mode():
-                out_ids = self.model.generate(
-                    **inputs,
-                    max_new_tokens=max_new_tokens,
-                    do_sample=False,
-                )
-            self.synchronize()
-            t_dec = time.perf_counter()
+            cross_kv = self.model.encode(input_features, valid_len=valid_len)
+            token_ids = self.model.greedy_decode(prompt_ids, cross_kv, max_new_tokens=max_new_tokens)
             prep_ms = 0.0
             enc_ms = 0.0
             dec_ms = 0.0
 
-        token_ids = out_ids[0].tolist()
-        text = self.processor.decode(out_ids, skip_special_tokens=True)
+        text = self.processor.decode(token_ids, skip_special_tokens=True)
         if isinstance(text, list):
             text = text[0]
         t_end = time.perf_counter()
@@ -133,20 +134,14 @@ class CohereTranscribeEngine:
         transcript_mode: str = "verbatim",
     ) -> np.ndarray:
         """Compute teacher-forced next-token logits for positions [prompt_len-1 : len-1]."""
-        inputs = self.processor.apply_transcription_request(
-            waveform,
-            language=language,
-            transcript_mode=transcript_mode,
+        prompt_ids = self._get_prompt_ids(language, transcript_mode)
+        prompt_len = len(prompt_ids)
+        input_features, valid_len = self._extract_features(waveform)
+        logits = self.model.teacher_forced_logits(
+            input_features=input_features,
+            valid_len=valid_len,
+            dec_input_ids=full_token_ids[:-1],
+            prompt_len=prompt_len,
         )
-        prompt_len = int(inputs["decoder_input_ids"].shape[1])
-        dec_in = torch.tensor([full_token_ids[:-1]], dtype=torch.long, device=self.device)
-        with torch.inference_mode():
-            out = self.model(
-                input_features=inputs["input_features"].to(self.device, dtype=self.dtype),
-                attention_mask=inputs["attention_mask"].to(self.device),
-                decoder_input_ids=dec_in,
-                use_cache=False,
-            )
-            logits = out.logits[0, prompt_len - 1 :, :].float().cpu().numpy()
-        self.synchronize()
-        return logits
+        mx.eval(logits)
+        return np.asarray(logits, dtype=np.float32)
