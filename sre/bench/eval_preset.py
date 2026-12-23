@@ -141,6 +141,7 @@ def main() -> int:
     ap.add_argument("--check-ref-logits", type=str, default=None)
     ap.add_argument("--logit-samples", type=int, default=16)
     ap.add_argument("--cache-limit-mb", type=int, default=None)
+    ap.add_argument("--quant", choices=["bf16", "q8", "q8-q6", "q8-q4", "q4"], default=None)
     args = ap.parse_args()
 
     model_dir, preset = resolve_model_dir(args.preset)
@@ -154,6 +155,8 @@ def main() -> int:
         kwargs = {}
         if args.cache_limit_mb is not None:
             kwargs["cache_limit_mb"] = args.cache_limit_mb
+        if args.quant is not None:
+            kwargs["quant_mode"] = args.quant
         engine = CohereTranscribeEngine(preset=preset or str(model_dir), **kwargs)
     load_s = time.perf_counter() - t_load
 
@@ -216,6 +219,10 @@ def main() -> int:
             "zh_cer_pct": acc["zh_cer_pct"],
             "avg_err_pct": acc["avg_err_pct"],
         }
+        if args.backend == "mlx":
+            import mlx.core as mx
+            row["active_mem_gb"] = round(mx.get_active_memory() / 1e9, 3)
+            row["peak_mem_gb"] = round(mx.get_peak_memory() / 1e9, 3)
         if args.measure_stages:
             row["stage_totals_s"] = {
                 "prep_s": round(sum(prep_ms) / 1e3, 4),

@@ -14,7 +14,7 @@ import numpy as np
 
 from .audio import load_audio_16k_mono
 from .features import NativeMelFeatureExtractor
-from .mlx_model import CohereAsrV2MLXModel
+from .mlx_model import QUANT_MODES, CohereAsrV2MLXModel
 from .presets import ModelPreset, get_preset, resolve_model_dir
 from .tokenizer import SimpleTokenizer
 
@@ -64,6 +64,7 @@ class CohereTranscribeEngine:
         fft_workers: int | None = None,
         cache_limit_mb: int | None = None,
         init_kv_cache_len: int | None = None,
+        quant_mode: str | None = None,
     ) -> None:
         target = preset if preset is not None else (model_path if model_path is not None else DEFAULT_PRESET)
         root, resolved_preset = resolve_model_dir(target)
@@ -72,6 +73,17 @@ class CohereTranscribeEngine:
         self.model_path = str(root)
         self.device = device
         self.dtype = dtype
+
+        eff_quant = (
+            quant_mode
+            if quant_mode is not None
+            else (resolved_preset.quant_mode if resolved_preset is not None else "bf16")
+        )
+        if eff_quant not in QUANT_MODES:
+            valid = ", ".join(QUANT_MODES.keys())
+            raise ValueError(f"Unknown quant_mode {eff_quant!r}. Valid modes: {valid}")
+        self.quant_mode = eff_quant
+        self.backend_name = f"mlx-{eff_quant}"
 
         proc_cfg_path = root / "processor_config.json"
         self._proc_cfg = json.loads(proc_cfg_path.read_text(encoding="utf-8")) if proc_cfg_path.exists() else {}
@@ -100,6 +112,7 @@ class CohereTranscribeEngine:
             self.model_path,
             cache_limit_mb=eff_cache_mb,
             init_kv_cache_len=eff_init_kv,
+            quant_mode=eff_quant,
         )
 
         self._prompt_template: list[str] = self._proc_cfg.get(

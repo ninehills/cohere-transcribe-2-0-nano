@@ -8,6 +8,7 @@ import sys
 import time
 
 from .engine import CohereTranscribeEngine
+from .mlx_model import QUANT_MODES
 from .presets import PRESETS
 
 
@@ -25,6 +26,12 @@ def build_parser() -> argparse.ArgumentParser:
         "--preset",
         default="nano",
         help="Model preset ('nano' or '2.0') or local model directory path (default: nano).",
+    )
+    p.add_argument(
+        "--quant",
+        choices=list(QUANT_MODES.keys()),
+        default=None,
+        help="Weight quantization mode: bf16, q8, q8-q6, q8-q4, or q4 (default: preset default).",
     )
     p.add_argument(
         "--language",
@@ -61,7 +68,7 @@ def main(argv: list[str] | None = None) -> int:
     lang = None if (args.language is None or args.language.lower() == "auto") else args.language
 
     t_load = time.perf_counter()
-    engine = CohereTranscribeEngine(preset=args.preset)
+    engine = CohereTranscribeEngine(preset=args.preset, quant_mode=args.quant)
     load_s = time.perf_counter() - t_load
 
     total_audio_s = 0.0
@@ -83,6 +90,7 @@ def main(argv: list[str] | None = None) -> int:
             row = {
                 "file": path,
                 "preset": engine.preset_name,
+                "quant": engine.quant_mode,
                 "language": lang or "auto",
                 "mode": args.mode,
                 "duration_s": round(dur_s, 3),
@@ -104,7 +112,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.stats and not args.as_json:
         agg_rtfx = total_audio_s / max(1e-9, total_wall_s)
         print(
-            f"[preset={engine.preset_name} load={load_s:.2f}s audio={total_audio_s:.2f}s "
+            f"[preset={engine.preset_name} quant={engine.quant_mode} load={load_s:.2f}s audio={total_audio_s:.2f}s "
             f"wall={total_wall_s:.3f}s rtfx={agg_rtfx:.1f}x]",
             file=sys.stderr,
         )
