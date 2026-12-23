@@ -223,6 +223,8 @@ class CohereAsrV2MLXModel:
         self._build_compiled_encoder()
         self._prefill_cache: dict[tuple[int, int], Callable] = {}
         self._dec_step_cache: dict[int, Callable] = {}
+        self._batch_prefill_cache: dict[tuple[int, int, int], Callable] = {}
+        self._batch_dec_step_cache: dict[tuple[int, int], Callable] = {}
         self._prompt_arr_cache: dict[tuple[int, ...], mx.array] = {}
 
     def _load_bf16_weights(self, root: Path, ff_scale_f: float, c: int) -> None:
@@ -858,6 +860,284 @@ class CohereAsrV2MLXModel:
         self._dec_step_cache[cache_len] = fn
         return fn
 
+    def _get_compiled_batch_prefill(self, batch_size: int, prompt_len: int, cache_len: int) -> Callable:
+        key = (batch_size, prompt_len, cache_len)
+        fn = self._batch_prefill_cache.get(key)
+        if fn is not None:
+            return fn
+
+        pad_len = cache_len - prompt_len
+        zero_pad = (
+            mx.zeros((batch_size, self.dec_kv_heads, pad_len, self.dec_head_dim), dtype=mx.bfloat16)
+            if pad_len > 0
+            else None
+        )
+        last_idx = (
+            self._offsets[prompt_len - 1]
+            if prompt_len - 1 < len(self._offsets)
+            else mx.array(prompt_len - 1, dtype=mx.int32)
+        )
+        if zero_pad is not None:
+            mx.eval(zero_pad)
+
+        dec_layers, embed_w, final_norm = self.decoder_layers, self.embed_w, self.dec_final_norm
+        lm_head_q = self.lm_head_q
+        dec_eps, dec_scale, dec_rope = self.dec_eps, self.dec_scale, self.dec_rope_base
+        dec_hidden, dec_heads, dec_kv_heads, dec_hd = (
+            self.dec_hidden,
+            self.dec_heads,
+            self.dec_kv_heads,
+            self.dec_head_dim,
+        )
+        bp = batch_size * prompt_len
+        sa_mask = "causal" if prompt_len > 1 else None
+        is_quant = self._quant_spec is not None
+
+        if not is_quant:
+            def _batch_dec_prefill(p_arr, cross_mask, *flat_cross_kv):
+                x = mx.broadcast_to(embed_w[p_arr][None, :, :], (batch_size, prompt_len, dec_hidden)).reshape(
+                    bp, dec_hidden
+                )
+                out_kv: list[mx.array] = []
+
+                for i, l in enumerate(dec_layers):
+                    ck = flat_cross_kv[2 * i]
+                    cv = flat_cross_kv[2 * i + 1]
+                    h = mx.fast.rms_norm(x, l.self_norm, dec_eps)
+                    q = mx.fast.rms_norm(
+                        (h @ l.self_q_w.T).reshape(batch_size, prompt_len, dec_heads, dec_hd),
+                        l.self_q_norm,
+                        dec_eps,
+                    ).transpose(0, 2, 1, 3)
+                    k = mx.fast.rms_norm(
+                        (h @ l.self_k_w.T).reshape(batch_size, prompt_len, dec_kv_heads, dec_hd),
+                        l.self_k_norm,
+                        dec_eps,
+                    ).transpose(0, 2, 1, 3)
+                    v = (h @ l.self_v_w.T).reshape(batch_size, prompt_len, dec_kv_heads, dec_hd).transpose(0, 2, 1, 3)
+                    q = mx.fast.rope(q, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=0)
+                    k = mx.fast.rope(k, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=0)
+                    if zero_pad is not None:
+                        out_kv.append(mx.concatenate([k, zero_pad], axis=2))
+                        out_kv.append(mx.concatenate([v, zero_pad], axis=2))
+                    else:
+                        out_kv.append(k)
+                        out_kv.append(v)
+                    sa = mx.fast.scaled_dot_product_attention(q, k, v, scale=dec_scale, mask=sa_mask)
+                    x = mx.addmm(x, sa.transpose(0, 2, 1, 3).reshape(bp, dec_hidden), l.self_o_w.T)
+
+                    h = mx.fast.rms_norm(x, l.cross_norm, dec_eps)
+                    cq = mx.fast.rms_norm(
+                        (h @ l.cross_q_w.T).reshape(batch_size, prompt_len, dec_heads, dec_hd),
+                        l.cross_q_norm,
+                        dec_eps,
+                    ).transpose(0, 2, 1, 3)
+                    ca = mx.fast.scaled_dot_product_attention(cq, ck, cv, scale=dec_scale, mask=cross_mask)
+                    x = mx.addmm(x, ca.transpose(0, 2, 1, 3).reshape(bp, dec_hidden), l.cross_o_w.T)
+
+                    h = mx.fast.rms_norm(x, l.ffn_norm, dec_eps)
+                    x = mx.addmm(x, nn.silu(h @ l.ffn_gate_w.T) * (h @ l.ffn_up_w.T), l.ffn_down_w.T)
+
+                last_x = mx.take(x.reshape(batch_size, prompt_len, dec_hidden), last_idx, axis=1)
+                last_h = mx.fast.rms_norm(last_x, final_norm, dec_eps)
+                next_toks = mx.argmax(last_h @ embed_w.T, axis=-1)
+                return (next_toks, *out_kv)
+        else:
+            dec_bits, dec_gs = self._quant_spec[1]
+
+            def _qmm(h: mx.array, w: QuantWeight) -> mx.array:
+                return mx.quantized_matmul(h, w[0], w[1], w[2], transpose=True, group_size=dec_gs, bits=dec_bits)
+
+            def _batch_dec_prefill(p_arr, cross_mask, *flat_cross_kv):
+                x = mx.broadcast_to(embed_w[p_arr][None, :, :], (batch_size, prompt_len, dec_hidden)).reshape(
+                    bp, dec_hidden
+                )
+                out_kv: list[mx.array] = []
+
+                for i, l in enumerate(dec_layers):
+                    ck = flat_cross_kv[2 * i]
+                    cv = flat_cross_kv[2 * i + 1]
+                    h = mx.fast.rms_norm(x, l.self_norm, dec_eps)
+                    q = mx.fast.rms_norm(
+                        _qmm(h, l.self_q_w).reshape(batch_size, prompt_len, dec_heads, dec_hd),
+                        l.self_q_norm,
+                        dec_eps,
+                    ).transpose(0, 2, 1, 3)
+                    k = mx.fast.rms_norm(
+                        _qmm(h, l.self_k_w).reshape(batch_size, prompt_len, dec_kv_heads, dec_hd),
+                        l.self_k_norm,
+                        dec_eps,
+                    ).transpose(0, 2, 1, 3)
+                    v = _qmm(h, l.self_v_w).reshape(batch_size, prompt_len, dec_kv_heads, dec_hd).transpose(0, 2, 1, 3)
+                    q = mx.fast.rope(q, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=0)
+                    k = mx.fast.rope(k, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=0)
+                    if zero_pad is not None:
+                        out_kv.append(mx.concatenate([k, zero_pad], axis=2))
+                        out_kv.append(mx.concatenate([v, zero_pad], axis=2))
+                    else:
+                        out_kv.append(k)
+                        out_kv.append(v)
+                    sa = mx.fast.scaled_dot_product_attention(q, k, v, scale=dec_scale, mask=sa_mask)
+                    x = x + _qmm(sa.transpose(0, 2, 1, 3).reshape(bp, dec_hidden), l.self_o_w)
+
+                    h = mx.fast.rms_norm(x, l.cross_norm, dec_eps)
+                    cq = mx.fast.rms_norm(
+                        _qmm(h, l.cross_q_w).reshape(batch_size, prompt_len, dec_heads, dec_hd),
+                        l.cross_q_norm,
+                        dec_eps,
+                    ).transpose(0, 2, 1, 3)
+                    ca = mx.fast.scaled_dot_product_attention(cq, ck, cv, scale=dec_scale, mask=cross_mask)
+                    x = x + _qmm(ca.transpose(0, 2, 1, 3).reshape(bp, dec_hidden), l.cross_o_w)
+
+                    h = mx.fast.rms_norm(x, l.ffn_norm, dec_eps)
+                    x = x + _qmm(nn.silu(_qmm(h, l.ffn_gate_w)) * _qmm(h, l.ffn_up_w), l.ffn_down_w)
+
+                last_x = mx.take(x.reshape(batch_size, prompt_len, dec_hidden), last_idx, axis=1)
+                last_h = mx.fast.rms_norm(last_x, final_norm, dec_eps)
+                next_toks = mx.argmax(_qmm(last_h, lm_head_q), axis=-1)
+                return (next_toks, *out_kv)
+
+        fn = mx.compile(_batch_dec_prefill)
+        self._batch_prefill_cache[key] = fn
+        return fn
+
+    def _get_compiled_batch_dec_step(self, batch_size: int, cache_len: int) -> Callable:
+        key = (batch_size, cache_len)
+        fn = self._batch_dec_step_cache.get(key)
+        if fn is not None:
+            return fn
+
+        pos_row = mx.arange(cache_len, dtype=mx.int32).reshape(1, 1, 1, cache_len)
+        mx.eval(pos_row)
+
+        dec_layers, embed_w, final_norm = self.decoder_layers, self.embed_w, self.dec_final_norm
+        lm_head_q = self.lm_head_q
+        n_layers = self.dec_layers_n
+        dec_eps, dec_scale, dec_rope = self.dec_eps, self.dec_scale, self.dec_rope_base
+        dec_hidden, dec_heads, dec_kv_heads, dec_hd = (
+            self.dec_hidden,
+            self.dec_heads,
+            self.dec_kv_heads,
+            self.dec_head_dim,
+        )
+        is_quant = self._quant_spec is not None
+
+        if not is_quant:
+            def _batch_dec_step(toks, offset, cross_mask, *flat_state):
+                x = embed_w[toks].reshape(batch_size, dec_hidden)
+                mask = pos_row <= offset
+                ck_offset = 2 * n_layers
+                new_kv: list[mx.array] = []
+
+                for i, l in enumerate(dec_layers):
+                    kc = flat_state[2 * i]
+                    vc = flat_state[2 * i + 1]
+                    ck = flat_state[ck_offset + 2 * i]
+                    cv = flat_state[ck_offset + 2 * i + 1]
+
+                    h = mx.fast.rms_norm(x, l.self_norm, dec_eps)
+                    q = mx.fast.rms_norm(
+                        (h @ l.self_q_w.T).reshape(batch_size, dec_heads, 1, dec_hd),
+                        l.self_q_norm,
+                        dec_eps,
+                    )
+                    k = mx.fast.rms_norm(
+                        (h @ l.self_k_w.T).reshape(batch_size, dec_kv_heads, 1, dec_hd),
+                        l.self_k_norm,
+                        dec_eps,
+                    )
+                    v = (h @ l.self_v_w.T).reshape(batch_size, dec_kv_heads, 1, dec_hd)
+                    q = mx.fast.rope(q, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=offset)
+                    k = mx.fast.rope(k, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=offset)
+                    kc = mx.slice_update(kc, k, offset, axes=[2])
+                    vc = mx.slice_update(vc, v, offset, axes=[2])
+                    new_kv.append(kc)
+                    new_kv.append(vc)
+                    sa = mx.fast.scaled_dot_product_attention(q, kc, vc, scale=dec_scale, mask=mask).reshape(
+                        batch_size, dec_hidden
+                    )
+                    x = mx.addmm(x, sa, l.self_o_w.T)
+
+                    h = mx.fast.rms_norm(x, l.cross_norm, dec_eps)
+                    cq = mx.fast.rms_norm(
+                        (h @ l.cross_q_w.T).reshape(batch_size, dec_heads, 1, dec_hd),
+                        l.cross_q_norm,
+                        dec_eps,
+                    )
+                    ca = mx.fast.scaled_dot_product_attention(cq, ck, cv, scale=dec_scale, mask=cross_mask).reshape(
+                        batch_size, dec_hidden
+                    )
+                    x = mx.addmm(x, ca, l.cross_o_w.T)
+
+                    h = mx.fast.rms_norm(x, l.ffn_norm, dec_eps)
+                    x = mx.addmm(x, nn.silu(h @ l.ffn_gate_w.T) * (h @ l.ffn_up_w.T), l.ffn_down_w.T)
+
+                h = mx.fast.rms_norm(x, final_norm, dec_eps)
+                next_toks = mx.argmax(h @ embed_w.T, axis=-1)
+                return (next_toks, *new_kv)
+        else:
+            dec_bits, dec_gs = self._quant_spec[1]
+
+            def _qmm(h: mx.array, w: QuantWeight) -> mx.array:
+                return mx.quantized_matmul(h, w[0], w[1], w[2], transpose=True, group_size=dec_gs, bits=dec_bits)
+
+            def _batch_dec_step(toks, offset, cross_mask, *flat_state):
+                x = embed_w[toks].reshape(batch_size, dec_hidden)
+                mask = pos_row <= offset
+                ck_offset = 2 * n_layers
+                new_kv: list[mx.array] = []
+
+                for i, l in enumerate(dec_layers):
+                    kc = flat_state[2 * i]
+                    vc = flat_state[2 * i + 1]
+                    ck = flat_state[ck_offset + 2 * i]
+                    cv = flat_state[ck_offset + 2 * i + 1]
+
+                    h = mx.fast.rms_norm(x, l.self_norm, dec_eps)
+                    q = mx.fast.rms_norm(
+                        _qmm(h, l.self_q_w).reshape(batch_size, dec_heads, 1, dec_hd),
+                        l.self_q_norm,
+                        dec_eps,
+                    )
+                    k = mx.fast.rms_norm(
+                        _qmm(h, l.self_k_w).reshape(batch_size, dec_kv_heads, 1, dec_hd),
+                        l.self_k_norm,
+                        dec_eps,
+                    )
+                    v = _qmm(h, l.self_v_w).reshape(batch_size, dec_kv_heads, 1, dec_hd)
+                    q = mx.fast.rope(q, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=offset)
+                    k = mx.fast.rope(k, dec_hd, traditional=False, base=dec_rope, scale=1.0, offset=offset)
+                    kc = mx.slice_update(kc, k, offset, axes=[2])
+                    vc = mx.slice_update(vc, v, offset, axes=[2])
+                    new_kv.append(kc)
+                    new_kv.append(vc)
+                    sa = mx.fast.scaled_dot_product_attention(q, kc, vc, scale=dec_scale, mask=mask).reshape(
+                        batch_size, dec_hidden
+                    )
+                    x = x + _qmm(sa, l.self_o_w)
+
+                    h = mx.fast.rms_norm(x, l.cross_norm, dec_eps)
+                    cq = mx.fast.rms_norm(
+                        _qmm(h, l.cross_q_w).reshape(batch_size, dec_heads, 1, dec_hd),
+                        l.cross_q_norm,
+                        dec_eps,
+                    )
+                    ca = mx.fast.scaled_dot_product_attention(cq, ck, cv, scale=dec_scale, mask=cross_mask).reshape(
+                        batch_size, dec_hidden
+                    )
+                    x = x + _qmm(ca, l.cross_o_w)
+
+                    h = mx.fast.rms_norm(x, l.ffn_norm, dec_eps)
+                    x = x + _qmm(nn.silu(_qmm(h, l.ffn_gate_w)) * _qmm(h, l.ffn_up_w), l.ffn_down_w)
+
+                h = mx.fast.rms_norm(x, final_norm, dec_eps)
+                next_toks = mx.argmax(_qmm(h, lm_head_q), axis=-1)
+                return (next_toks, *new_kv)
+
+        fn = mx.compile(_batch_dec_step)
+        self._batch_dec_step_cache[key] = fn
+        return fn
+
     def encode(self, input_features: mx.array, valid_len: int | None = None) -> list[tuple[mx.array, mx.array]]:
         """Run Metal-fused subsampler + N Conformer blocks + batched cross-KV precomputation."""
         mel = input_features[:, :valid_len, :] if (valid_len is not None and valid_len < input_features.shape[1]) else input_features
@@ -974,6 +1254,98 @@ class CohereAsrV2MLXModel:
             if tok_val == eos or queued_tok is None:
                 break
             next_tok = queued_tok
+            offset += 1
+
+        return out_ids
+
+    def batch_greedy_decode(
+        self,
+        prompt_ids: list[int],
+        cross_kv_list: list[list[tuple[mx.array, mx.array]]],
+        max_new_tokens: int = 256,
+    ) -> list[list[int]]:
+        """Run concurrent batched GPU greedy decoding over B encoded chunks with exact cross-attention masking."""
+        batch_size = len(cross_kv_list)
+        if batch_size == 0:
+            return []
+        if batch_size == 1:
+            return [self.greedy_decode(prompt_ids, cross_kv_list[0], max_new_tokens=max_new_tokens)]
+        if max_new_tokens <= 0:
+            return [list(prompt_ids) for _ in range(batch_size)]
+
+        prompt_len = len(prompt_ids)
+        needed = prompt_len + max_new_tokens
+        max_cache = 264 if needed <= 264 else ((needed + 63) // 64) * 64
+        init_cache = self.init_kv_cache_len
+        cache_len = init_cache if (init_cache > prompt_len and init_cache < max_cache) else max_cache
+
+        t_enc = [int(kv[0][0].shape[2]) for kv in cross_kv_list]
+        max_t = max(t_enc)
+        padded_t = ((max_t + 63) // 64) * 64
+        flat_cross_kv_list: list[mx.array] = []
+        for i in range(self.dec_layers_n):
+            cks: list[mx.array] = []
+            cvs: list[mx.array] = []
+            for b in range(batch_size):
+                ck_b, cv_b = cross_kv_list[b][i]
+                pad = padded_t - t_enc[b]
+                if pad > 0:
+                    pad_spec = [(0, 0), (0, 0), (0, pad), (0, 0)]
+                    ck_b = mx.pad(ck_b, pad_spec)
+                    cv_b = mx.pad(cv_b, pad_spec)
+                cks.append(ck_b)
+                cvs.append(cv_b)
+            flat_cross_kv_list.append(mx.concatenate(cks, axis=0))
+            flat_cross_kv_list.append(mx.concatenate(cvs, axis=0))
+        flat_cross_kv = tuple(flat_cross_kv_list)
+
+        cross_mask = (
+            mx.arange(padded_t, dtype=mx.int32)[None, :] < mx.array(t_enc, dtype=mx.int32)[:, None]
+        ).reshape(batch_size, 1, 1, padded_t)
+
+        prefill_fn = self._get_compiled_batch_prefill(batch_size, prompt_len, cache_len)
+        pf_out = prefill_fn(self._get_prompt_array(prompt_ids), cross_mask, *flat_cross_kv)
+        next_toks = pf_out[0]
+        kv_state = pf_out[1:]
+        mx.async_eval(next_toks)
+
+        dec_step_fn = self._get_compiled_batch_dec_step(batch_size, cache_len)
+        offsets = self._offsets
+        out_ids = [list(prompt_ids) for _ in range(batch_size)]
+        finished = [False] * batch_size
+        remaining = batch_size
+        eos = self.eos_token_id
+        offset = prompt_len
+
+        for step in range(max_new_tokens):
+            if step + 1 < max_new_tokens:
+                if offset >= cache_len:
+                    new_cache = max_cache if offset < max_cache else ((offset + 64) // 64) * 64
+                    pad_spec = [(0, 0), (0, 0), (0, new_cache - cache_len), (0, 0)]
+                    kv_state = tuple(mx.pad(arr, pad_spec) for arr in kv_state)
+                    cache_len = new_cache
+                    dec_step_fn = self._get_compiled_batch_dec_step(batch_size, cache_len)
+
+                off_arr = offsets[offset] if offset < len(offsets) else mx.array(offset, dtype=mx.int32)
+                step_out = dec_step_fn(next_toks, off_arr, cross_mask, *kv_state, *flat_cross_kv)
+                queued_toks = step_out[0]
+                kv_state = step_out[1:]
+                mx.async_eval(queued_toks)
+            else:
+                queued_toks = None
+
+            tok_vals = next_toks.tolist()
+            for b in range(batch_size):
+                if not finished[b]:
+                    tv = int(tok_vals[b])
+                    out_ids[b].append(tv)
+                    if tv == eos:
+                        finished[b] = True
+                        remaining -= 1
+
+            if remaining == 0 or queued_toks is None:
+                break
+            next_toks = queued_toks
             offset += 1
 
         return out_ids

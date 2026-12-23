@@ -16,6 +16,7 @@ from .audio import load_audio_16k_mono
 from .features import NativeMelFeatureExtractor
 from .mlx_model import QUANT_MODES, CohereAsrV2MLXModel
 from .presets import ModelPreset, get_preset, resolve_model_dir
+from .segmenter import segment_waveform
 from .tokenizer import SimpleTokenizer
 
 DEFAULT_PRESET = "nano"
@@ -47,6 +48,7 @@ class TranscribeResult:
     enc_ms: float
     dec_ms: float
     total_ms: float
+    num_chunks: int = 1
 
 
 class CohereTranscribeEngine:
@@ -216,16 +218,68 @@ class CohereTranscribeEngine:
                 total_ms=(t_end - t0) * 1e3,
             )
 
-        chunks = self.feature_extractor.split_audio_chunks_energy(waveform)
+        t_seg0 = time.perf_counter()
+        chunks = segment_waveform(
+            waveform,
+            max_chunk_s=30.0,
+            target_chunk_s=22.0,
+            min_chunk_s=6.0,
+            sr=self.feature_extractor.sampling_rate,
+        )
+        n_chunks = len(chunks)
+        max_batch = 8 if self.model.dec_layers_n >= 8 else 12
+
+        indexed = list(enumerate(chunks))
+        if n_chunks > max_batch:
+            indexed.sort(key=lambda item: item[1].shape[0])
+
+        ordered_token_ids: list[list[int]] = [[] for _ in range(n_chunks)]
+        prep_ms = (time.perf_counter() - t_seg0) * 1e3 if measure_stages else 0.0
+        enc_ms = dec_ms = 0.0
+
+        for b_start in range(0, n_chunks, max_batch):
+            micro_batch = indexed[b_start : b_start + max_batch]
+            batch_cross_kv: list[list[tuple[mx.array, mx.array]]] = []
+
+            if measure_stages:
+                for _, chunk in micro_batch:
+                    tp0 = time.perf_counter()
+                    input_features, valid_len = self._extract_features(chunk)
+                    if self.feature_extractor.backend == "mlx":
+                        mx.eval(input_features)
+                    tp1 = time.perf_counter()
+                    prep_ms += (tp1 - tp0) * 1e3
+
+                    ckv = self.model.encode(input_features, valid_len=valid_len)
+                    mx.eval(*[arr for kv in ckv for arr in kv])
+                    te1 = time.perf_counter()
+                    enc_ms += (te1 - tp1) * 1e3
+                    batch_cross_kv.append(ckv)
+
+                td0 = time.perf_counter()
+                batch_tids = self.model.batch_greedy_decode(
+                    prompt_ids, batch_cross_kv, max_new_tokens=max_new_tokens
+                )
+                self.synchronize()
+                dec_ms += (time.perf_counter() - td0) * 1e3
+            else:
+                for _, chunk in micro_batch:
+                    input_features, valid_len = self._extract_features(chunk)
+                    ckv = self.model.encode(input_features, valid_len=valid_len)
+                    mx.async_eval(*[arr for kv in ckv for arr in kv])
+                    batch_cross_kv.append(ckv)
+
+                batch_tids = self.model.batch_greedy_decode(
+                    prompt_ids, batch_cross_kv, max_new_tokens=max_new_tokens
+                )
+
+            for (orig_idx, _), tids in zip(micro_batch, batch_tids):
+                ordered_token_ids[orig_idx] = tids
+
         chunk_texts: list[str] = []
         all_token_ids: list[int] = list(prompt_ids)
-        prep_ms = enc_ms = dec_ms = 0.0
         gen_tokens = 0
-        for chunk in chunks:
-            tids, p_ms, e_ms, d_ms = self._transcribe_chunk(chunk, prompt_ids, max_new_tokens, measure_stages)
-            prep_ms += p_ms
-            enc_ms += e_ms
-            dec_ms += d_ms
+        for tids in ordered_token_ids:
             gen_tokens += max(0, len(tids) - prompt_len)
             all_token_ids.extend(tids[prompt_len:])
             ct = self._decode_tokens(tids)
@@ -249,6 +303,7 @@ class CohereTranscribeEngine:
             enc_ms=enc_ms,
             dec_ms=dec_ms,
             total_ms=(t_end - t0) * 1e3,
+            num_chunks=n_chunks,
         )
 
     def transcribe_file(

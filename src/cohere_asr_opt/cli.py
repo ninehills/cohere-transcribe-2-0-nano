@@ -25,7 +25,7 @@ def build_parser() -> argparse.ArgumentParser:
     p.add_argument(
         "--preset",
         default="nano",
-        help="Model preset ('nano' or '2.0') or local model directory path (default: nano).",
+        help="Model preset (e.g. 'nano', 'nano-q8', '2.0', '2.0-bf16', '2.0-q8', '2.0-q8-q4', '2.0-q4') or local path (default: nano).",
     )
     p.add_argument(
         "--quant",
@@ -58,7 +58,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.list_presets:
         for name, preset in PRESETS.items():
             aliases = f" (aliases: {', '.join(preset.aliases)})" if preset.aliases else ""
-            print(f"{name:6s} -> {preset.repo_id} | {preset.description}{aliases}")
+            print(f"{name:10s} -> {preset.repo_id} [{preset.quant_mode}] | {preset.description}{aliases}")
         return 0
 
     if not args.audio:
@@ -73,6 +73,8 @@ def main(argv: list[str] | None = None) -> int:
 
     total_audio_s = 0.0
     total_wall_s = 0.0
+    total_chunks = 0
+    max_chunks = 1
 
     for path in args.audio:
         res, dur_s = engine.transcribe_file(
@@ -84,6 +86,9 @@ def main(argv: list[str] | None = None) -> int:
         )
         total_audio_s += dur_s
         total_wall_s += res.total_ms / 1e3
+        total_chunks += res.num_chunks
+        if res.num_chunks > max_chunks:
+            max_chunks = res.num_chunks
         rtfx = dur_s / max(1e-9, res.total_ms / 1e3)
 
         if args.as_json:
@@ -102,6 +107,8 @@ def main(argv: list[str] | None = None) -> int:
                 "rtfx": round(rtfx, 2),
                 "text": res.text,
             }
+            if res.num_chunks > 1:
+                row["chunks"] = res.num_chunks
             print(json.dumps(row, ensure_ascii=False), flush=True)
         else:
             if len(args.audio) > 1:
@@ -111,9 +118,10 @@ def main(argv: list[str] | None = None) -> int:
 
     if args.stats and not args.as_json:
         agg_rtfx = total_audio_s / max(1e-9, total_wall_s)
+        chunks_str = f" chunks={total_chunks}" if max_chunks > 1 else ""
         print(
             f"[preset={engine.preset_name} quant={engine.quant_mode} load={load_s:.2f}s audio={total_audio_s:.2f}s "
-            f"wall={total_wall_s:.3f}s rtfx={agg_rtfx:.1f}x]",
+            f"wall={total_wall_s:.3f}s rtfx={agg_rtfx:.1f}x{chunks_str}]",
             file=sys.stderr,
         )
     return 0
