@@ -46,20 +46,20 @@
 推荐使用 [`uv`](https://docs.astral.sh/uv/) 一键安装独立命令行工具：
 
 ```bash
-uv tool install git+https://github.com/ninehills/cohere-transcribe-2-0-nano
+uv tool install git+https://github.com/ninehills/cohere-asr-mlx
 ```
 
 或使用 `pip` 安装：
 
 ```bash
-pip install git+https://github.com/ninehills/cohere-transcribe-2-0-nano
+pip install git+https://github.com/ninehills/cohere-asr-mlx
 ```
 
 本地源码安装：
 
 ```bash
-git clone https://github.com/ninehills/cohere-transcribe-2-0-nano.git
-cd cohere-transcribe-2-0-nano
+git clone https://github.com/ninehills/cohere-asr-mlx.git
+cd cohere-asr-mlx
 uv tool install .
 ```
 

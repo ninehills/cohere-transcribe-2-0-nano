@@ -14,8 +14,8 @@ dependencies = [
 ]
 
 [project.urls]
-Homepage = "https://github.com/ninehills/cohere-transcribe-2-0-nano"
-Repository = "https://github.com/ninehills/cohere-transcribe-2-0-nano"
+Homepage = "https://github.com/ninehills/cohere-asr-mlx"
+Repository = "https://github.com/ninehills/cohere-asr-mlx"
 
 [project.optional-dependencies]
 eval = [
